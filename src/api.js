@@ -30,7 +30,10 @@ window.clipboardAPI = {
   },
   loadSettings: () => invoke('load_settings'),
   saveSettings: settings => invoke('save_settings', { settings }),
+  // Two records, two calls: `saveWindowState` writes only "where I left it"; the explicit
+  // stamp below is the only thing that may move the window's home (`windowDefault`).
   saveWindowState: () => invoke('save_window_state'),
+  saveDefaultWindowState: () => invoke('save_default_window_state'),
   adjustWindowBorderlessEdges: expand => invoke('adjust_window_borderless_edges', { expand }),
   setDisplayersEnabledWindowConstraint: enabled => invoke('set_displayers_enabled_window_constraint', { enabled }),
   drainClipboardItems: () => invoke('drain_clipboard_items'),

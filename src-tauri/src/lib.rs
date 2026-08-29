@@ -293,7 +293,19 @@ struct Settings {
     dual_displayers: bool,
     active_displayer: usize,
     max_history: usize,
+    // Where the window was LAST LEFT. Rewritten at the end of every drag or resize and on
+    // close, so it is a running record, never a stable reference point — that is
+    // `window_default` below.
     window: Option<WindowState>,
+    // Where the window BELONGS: its home. Written by exactly one thing, the explicit
+    // "Save as default position" button. It is a separate record because the desk switches
+    // between three monitors and a single sim-racing display; the topology change sweeps
+    // every window onto whatever surface survives, and `window-control`'s "send all apps
+    // home" restores each app from its own record. When one record served both jobs, a drag
+    // overwrote the stamped home within 250 ms and there was nothing left to restore — a
+    // default anything else can move is not a default.
+    #[serde(default)]
+    window_default: Option<WindowState>,
     displayers: Vec<DisplayerSettings>,
 }
 
@@ -324,6 +336,7 @@ impl Default for Settings {
             active_displayer: 0,
             max_history: HISTORY_LIMIT,
             window: None,
+            window_default: None,
             displayers: vec![first, second],
         }
     }
@@ -1681,14 +1694,24 @@ fn load_settings(app: AppHandle) -> Settings {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
-    let settings = normalize_settings(settings);
+    let mut settings = normalize_settings(settings);
+    // The home has exactly one writer (`save_default_window_state`). The frontend round-trips
+    // the whole settings object on every toggle, so carry the stored value over whatever it
+    // sent — otherwise a settings load that fell back to defaults would quietly null the home
+    // out on the next checkbox click, which is the same class of bug this key exists to fix.
+    settings.window_default = load_settings_inner(&app).window_default;
     save_settings_inner(&app, &settings)?;
     Ok(settings)
 }
 
-fn persist_window_state(
+/// Measure the window's current logical shape and write it into `window` — and, only when
+/// `also_default` is set, into `window_default` as well. The flag is what keeps the two
+/// records apart: the automatic saves (drag end, close) pass `false`, so nothing but the
+/// explicit stamp can move the home.
+fn persist_window_state_inner(
     app: &AppHandle,
     window: &WebviewWindow,
+    also_default: bool,
 ) -> Result<Option<WindowBounds>, String> {
     // Skip while hidden or minimized: inner_size() can report a transient/tiny size that
     // would otherwise shrink the window on the next launch.
@@ -1705,8 +1728,18 @@ fn persist_window_state(
     }
     let bounds = window_bounds_from_state(&state);
     settings.window = Some(state);
+    if also_default {
+        settings.window_default = Some(state);
+    }
     save_settings_inner(app, &settings)?;
     Ok(Some(bounds))
+}
+
+fn persist_window_state(
+    app: &AppHandle,
+    window: &WebviewWindow,
+) -> Result<Option<WindowBounds>, String> {
+    persist_window_state_inner(app, window, false)
 }
 
 #[tauri::command]
@@ -1715,6 +1748,109 @@ fn save_window_state(
     window: WebviewWindow,
 ) -> Result<Option<WindowBounds>, String> {
     persist_window_state(&app, &window)
+}
+
+/// The explicit "Save as default position" stamp. Writes the home (`window_default`) and the
+/// last-left record (`window`) together, so the app also *opens* where the user just declared
+/// it belongs instead of waiting for the next drag to agree.
+#[tauri::command]
+fn save_default_window_state(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<WindowBounds>, String> {
+    persist_window_state_inner(&app, &window, true)
+}
+
+// ---------- recording a placement: the END of a gesture, never a move ----------
+//
+// A window the user drags runs inside Windows' modal size/move loop and gets
+// WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE around it. A window *Windows* relocates --
+// shoved off a display that vanished, or clamped to a work area that changed --
+// is moved by fiat and enters no loop at all. Keying the save on the end of the
+// loop makes an OS relocation structurally unrecordable rather than merely
+// guarded.
+//
+// This replaces the frontend's `blur` + `resize` listeners. Neither is a
+// placement signal: a display topology change blurs every window on the desktop
+// at once, and measured 2026-08-29 that made three sibling apps write the swept
+// position into their own records within 245 ms of each other, losing where they
+// belonged with no way back. This app escaped only because its record happened
+// not to be rewritten; the defect was identical.
+
+#[cfg(target_os = "windows")]
+static SHAPE_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
+static SHAPE_SAVE_WAITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Debounce to the end of a gesture: one waiter per drag, not one per message.
+#[cfg(target_os = "windows")]
+fn schedule_shape_save() {
+    if SHAPE_SAVE_WAITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if SHAPE_APP.get().is_none() {
+        SHAPE_SAVE_WAITING.store(false, Ordering::SeqCst);
+        return;
+    }
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(250));
+        SHAPE_SAVE_WAITING.store(false, Ordering::SeqCst);
+        let Some(app) = SHAPE_APP.get() else {
+            return;
+        };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = persist_window_state(&handle, &w);
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "windows")]
+mod drag_watch {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use tauri::WebviewWindow;
+
+    type Hwnd = *mut c_void;
+    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(prev: WndProc, hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize;
+    }
+
+    const GWLP_WNDPROC: i32 = -4;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+
+    static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
+        if msg == WM_EXITSIZEMOVE {
+            super::schedule_shape_save();
+        }
+        let prev = OLD_WNDPROC.load(Ordering::Relaxed);
+        if prev == 0 {
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        CallWindowProcW(std::mem::transmute::<isize, WndProc>(prev), hwnd, msg, w, l)
+    }
+
+    /// Chain onto the window's proc. Observing only -- every message is passed on.
+    pub fn install(window: &WebviewWindow) {
+        let Ok(handle) = window.hwnd() else {
+            return;
+        };
+        let hwnd = handle.0 as Hwnd;
+        unsafe {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as isize);
+            OLD_WNDPROC.store(prev, Ordering::Relaxed);
+        }
+    }
 }
 
 #[tauri::command]
@@ -2298,13 +2434,32 @@ pub fn run() {
             start_clipboard_watcher(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 square_window_corners(&window);
-                let settings = load_settings_inner(app.handle());
+                let mut settings = load_settings_inner(app.handle());
+                // One-time migration to the two-record model. Before `windowDefault` existed,
+                // `window` carried both meanings, so on the first launch after this change it
+                // still holds the home the user last stamped — seed from it so that home is
+                // not lost. Only ever seeds an ABSENT key: an existing `windowDefault` belongs
+                // to the explicit stamp and is never overwritten here.
+                if settings.window_default.is_none() {
+                    if let Some(bounds) = settings.window {
+                        settings.window_default = Some(bounds);
+                        let _ = save_settings_inner(app.handle(), &settings);
+                    }
+                }
                 let _ = apply_window_min_size(&window, settings.displayers_enabled);
                 if settings.remember_window_position {
                     if let Some(bounds) = settings.window {
                         let _ =
                             set_window_bounds(&window, &bounds, settings.expand_borderless_edges);
                     }
+                }
+                // Record placements from the end of the user's own gesture.
+                // `persist_window_state` re-reads the settings on every call, so
+                // this is safe to install regardless of the current preference.
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = SHAPE_APP.set(app.handle().clone());
+                    drag_watch::install(&window);
                 }
             }
 
@@ -2355,6 +2510,7 @@ pub fn run() {
             open_text_in_editor,
             paste_default_image,
             remove_default_image,
+            save_default_window_state,
             save_image_as_default,
             save_hidden_history,
             save_settings,

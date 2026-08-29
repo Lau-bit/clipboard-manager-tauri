@@ -198,6 +198,18 @@ button {
   color: #ffffff;
 }
 
+.settings-note {
+  padding: 2px 8px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+/* Collapsed until something is actually reported, so the panel keeps its usual height. */
+.settings-note:empty {
+  display: none;
+}
+
 .opened-image-size-row {
   justify-content: space-between;
 }

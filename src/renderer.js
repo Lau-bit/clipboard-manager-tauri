@@ -101,6 +101,8 @@ const els = {
   previewBiasControl: document.getElementById('preview-bias-control'),
   previewBiasLetter: document.getElementById('preview-bias-letter'),
   previewBiasValue: document.getElementById('preview-bias-value'),
+  btnSaveDefaultPosition: document.getElementById('btn-save-default-position'),
+  defaultPositionNote: document.getElementById('default-position-note'),
   btnAttentionAnchors: document.getElementById('btn-attention-anchors'),
   displayers: document.getElementById('displayers'),
   historyPanel: document.getElementById('history-panel'),
@@ -195,6 +197,9 @@ function defaultSettings() {
     activeDisplayer: 0,
     maxHistory: HISTORY_LIMIT,
     window: null,
+    // The window's home. Shape parity only — the backend owns this key and carries the
+    // stored value across every save, so nothing the frontend sends here can clear it.
+    windowDefault: null,
     displayers: [
       {
         mode: 'defaultImage',
@@ -457,6 +462,32 @@ function saveWindowSoonAfterDrag() {
   setTimeout(scheduleWindowSave, 350);
   setTimeout(scheduleWindowSave, 1000);
   setTimeout(scheduleWindowSave, 1800);
+}
+
+// Declaring where the window BELONGS, which is not the same as where it last was. The two
+// live in separate settings keys on purpose: `window` is rewritten at the end of every drag
+// and on close, so when it also served as the default, dragging the window destroyed the
+// stamp within 250 ms. This button writes `windowDefault` (the home, which nothing else
+// touches) and `window` (so the app also opens there next time). `window-control`'s "send
+// all apps home" reads the home to put each app back after a display-topology change sweeps
+// it onto the wrong monitor — a second desk, a sim-racing display.
+async function saveDefaultWindowPosition() {
+  let bounds = null;
+  try {
+    bounds = await window.clipboardAPI.saveDefaultWindowState();
+  } catch {
+    els.defaultPositionNote.textContent = 'Could not save the position.';
+    return;
+  }
+  if (!bounds) {
+    // The backend declines while hidden or minimized, where the measured shape is a lie.
+    els.defaultPositionNote.textContent = 'Restore the window first — nothing was saved.';
+    return;
+  }
+  const shape = `${bounds.x}, ${bounds.y} · ${bounds.width}×${bounds.height}`;
+  els.defaultPositionNote.textContent = state.settings.rememberWindowPosition
+    ? `Default position saved: ${shape}`
+    : `Saved: ${shape} — turn on "Remember last app position on startup" to launch there.`;
 }
 
 function applySettingsClasses() {
@@ -1968,6 +1999,9 @@ async function startClipboardDrain() {
 
 function setSettingsOpen(open) {
   state.settingsOpen = open;
+  // The stamp confirmation names coordinates the window may have left since; it must not
+  // read as still true the next time the panel is opened.
+  if (!open) els.defaultPositionNote.textContent = '';
   applySettingsClasses();
 }
 
@@ -2003,6 +2037,10 @@ function bindChrome() {
   els.btnImagePickerClose.addEventListener('click', closeImagePicker);
   els.imagePicker.addEventListener('click', event => {
     if (event.target === els.imagePicker) closeImagePicker();
+  });
+  els.btnSaveDefaultPosition.addEventListener('click', event => {
+    event.stopPropagation();
+    saveDefaultWindowPosition();
   });
   els.btnAttentionAnchors.addEventListener('click', event => {
     event.stopPropagation();
@@ -2143,10 +2181,16 @@ function bindChrome() {
     els.contextMenu.classList.remove('open');
     setSettingsOpen(false);
   });
-  window.addEventListener('resize', scheduleWindowSave);
   // Cell size changes with the window, so the per-image px bias has to be recomputed.
   window.addEventListener('resize', applyAllThumbBias);
-  window.addEventListener('blur', scheduleWindowSave);
+  // The geometry save used to hang off `resize` and `blur` here. Neither is a
+  // placement signal: `blur` fires when another window takes focus, when the
+  // screen locks, and — the case that did the damage — when a display topology
+  // change sweeps the desktop, which blurs every window at once. `resize` has
+  // the same defect via WM_DPICHANGED. It now runs in Rust off WM_EXITSIZEMOVE,
+  // the end of Windows' modal size/move loop, which only a gesture the *user*
+  // made ever enters. Full account:
+  // D:\Users\slaur\Documents\claude-config-archive\app-window-positions-sim-racing-topology-2026-08-29.md
   window.addEventListener('beforeunload', () => {
     clearTimeout(state.anchorSaveTimer);
     clearTimeout(state.pollTimer);
