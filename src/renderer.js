@@ -1344,6 +1344,10 @@ function closeImagePicker() {
   state.imagePickerOpen = false;
   els.imagePicker.classList.remove('open');
   els.imagePicker.setAttribute('aria-hidden', 'true');
+  // Drop the tiles. Closing only hides the overlay, so without this every pool image stays
+  // in the document — at full resolution — for the rest of the session, and one glance at
+  // the picker pins the whole pool's decoded bitmaps. openImagePicker rebuilds them.
+  els.imagePickerGrid.replaceChildren();
 }
 
 async function renderImagePool() {
@@ -1353,6 +1357,14 @@ async function renderImagePool() {
     pool = await window.clipboardAPI.listDefaultImages();
   } catch (error) {
     console.error(error);
+  }
+
+  // Escape can close the picker during the await above (and every pool mutation re-renders
+  // through here after one). Repopulating a hidden overlay would silently undo the teardown
+  // in closeImagePicker, so the "tiles exist only while open" invariant is enforced here.
+  if (!state.imagePickerOpen) {
+    els.imagePickerGrid.replaceChildren();
+    return;
   }
 
   const tiles = [
@@ -1534,6 +1546,10 @@ function closeAnchorManager() {
   state.anchorManagerOpen = false;
   els.anchorManager.classList.remove('open');
   els.anchorManager.setAttribute('aria-hidden', 'true');
+  // Same reason as closeImagePicker: every row carries a full-resolution anchor <img>, and
+  // anchors are unlimited. openAnchorManager rebuilds the rows from state, and
+  // state.focusedAnchorIndex survives independently, so nothing is lost by dropping them.
+  els.anchorManagerList.replaceChildren();
 }
 
 function updateAnchorManagerCount() {
@@ -1544,6 +1560,14 @@ function updateAnchorManagerCount() {
 }
 
 function renderAnchorManager() {
+  // Several callers (addAnchor, deleteAnchor, clearActiveAnchors, updateAnchor) reach here
+  // only after `await saveSettings()`, by which point Escape may have closed the panel.
+  // Guarding once here keeps "rows exist only while open" true for every caller, present
+  // and future, instead of repeating the check at each call site.
+  if (!state.anchorManagerOpen) {
+    els.anchorManagerList.replaceChildren();
+    return;
+  }
   updateAnchorManagerCount();
   const rows = state.settings.attentionAnchors.map((anchor, index) => createAnchorEditor(anchor, index));
   els.anchorManagerList.replaceChildren(...rows);
@@ -1864,6 +1888,11 @@ function startAnchorDrag(event, row) {
 }
 
 async function commitAnchorOrderFromDom(focusAnchorId = null) {
+  // A drag can outlive the panel: Escape closes the manager while the pointer is still down,
+  // and the rows go with it. There is then no DOM order to read — and none to lose, since a
+  // drag only ever reorders nodes, never state. Bail rather than fall into the mismatch
+  // branch below, which would re-render rows into a closed panel.
+  if (!state.anchorManagerOpen) return;
   const ids = [...els.anchorManagerList.querySelectorAll('.anchor-editor')].map(item => item.dataset.anchorId);
   const byId = new Map(state.settings.attentionAnchors.map(anchor => [anchor.id, anchor]));
   const reordered = ids.map(id => byId.get(id)).filter(Boolean);

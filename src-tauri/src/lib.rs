@@ -1,14 +1,16 @@
 use arboard::{Clipboard, ImageData};
 use image::{
     codecs::png::{CompressionType, FilterType, PngEncoder},
-    imageops, ColorType, ImageEncoder, ImageFormat, ImageReader, RgbaImage,
+    imageops, ColorType, ImageEncoder, ImageFormat, ImageReader, Limits, RgbaImage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     fs::{self, File},
     hash::{Hash, Hasher},
+    io::BufReader,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -34,7 +36,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 #[cfg(windows)]
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -53,6 +55,40 @@ const DEFAULTS_DIR: &str = "default-images";
 const SETTINGS_FILE: &str = "settings.json";
 const HIDDEN_HISTORY_FILE: &str = "attention-anchor-hidden-history.json";
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "ico"];
+
+/// Where `open_text_in_editor` spills a text item so the OS text editor can open it. Named
+/// here rather than inline because the wipe at startup has to name the same directory.
+const TEXT_EDITOR_TEMP_DIR: &str = "clipboard-manager-text";
+
+/// Clipboard text longer than this is truncated at capture. Without a cap, one enormous copy
+/// (a log file, a database dump) is held in the pending queue, cloned into the fingerprint,
+/// and shipped whole over IPC — for content the grid only ever shows the first line of.
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+/// Ceilings for decoding an image that arrived from outside the app. A clipboard manager
+/// decodes whatever the user happens to copy without anyone clicking anything, so a small
+/// file declaring enormous dimensions is a decompression bomb aimed at a passive reader.
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// A file offered to the shared pool larger than this is refused before it is decoded.
+const MAX_POOL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How long a *text* entry may survive in the anchor hidden-history. Image entries are bounded
+/// by their cache file, which the startup wipe removes; text has no such backing file, so
+/// without this a copied secret sits in the roaming profile indefinitely.
+const HIDDEN_HISTORY_TEXT_TTL_MS: u128 = 24 * 60 * 60 * 1000;
+
+/// The clipboard formats a producer sets to say "do not record this". Presence alone is the
+/// signal for the first two; `CanIncludeInClipboardHistory` carries a DWORD and means exclude
+/// only when that value is zero.
+#[cfg(windows)]
+const CLIPBOARD_EXCLUDE_MARKERS: &[&str] = &[
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+];
+#[cfg(windows)]
+const CLIPBOARD_HISTORY_MARKER: &str = "CanIncludeInClipboardHistory";
 // The clipboard history grid always has a fixed 6 rows; the frontend's column setting (1-5)
 // is what actually determines how many items are visible at once (columns * rows).
 const HISTORY_ROWS: usize = 6;
@@ -596,10 +632,7 @@ fn save_thumbnail_from_file(
     sequence: u32,
     created_at: u128,
 ) -> Result<Option<String>, String> {
-    let image = ImageReader::open(source)
-        .map_err(|error| format!("Failed to open clipboard image file: {error}"))?
-        .with_guessed_format()
-        .map_err(|error| format!("Failed to detect clipboard image format: {error}"))?
+    let image = open_bounded_image(source)?
         .decode()
         .map_err(|error| format!("Failed to decode clipboard image: {error}"))?
         .to_rgba8();
@@ -624,11 +657,26 @@ fn default_images_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .join(DEFAULTS_DIR))
 }
 
+/// Where `open_text_in_editor` writes a text item so the OS can hand it to a text editor.
+fn text_editor_temp_dir() -> PathBuf {
+    std::env::temp_dir().join(TEXT_EDITOR_TEMP_DIR)
+}
+
+/// Wipe every transient spill of clipboard content: the decoded image cache, and the plaintext
+/// `.txt` files `open_text_in_editor` leaves in the temp directory.
+///
+/// The temp files belong here — not only in `clear_history` — because they are exactly as
+/// transient as the image cache and were the one copy nothing ever removed. Both call sites
+/// reach this function, so both now clear both.
 fn clean_history_cache(app: &AppHandle) {
     if let Ok(dir) = cache_dir(app) {
         if dir.exists() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+    let temp = text_editor_temp_dir();
+    if temp.exists() {
+        let _ = fs::remove_dir_all(temp);
     }
 }
 
@@ -661,6 +709,40 @@ fn trim_history_cache(app: &AppHandle) {
     for (_, path) in files.into_iter().skip(HISTORY_CACHE_FILE_LIMIT) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// Open an image that came from outside the app, with hard ceilings on what its header may
+/// ask the decoder to allocate.
+///
+/// `image` allocates what the header declares, so a ~1 KB PNG claiming 60000x60000 is a
+/// multi-gigabyte allocation. The trigger here is passive — copying such a file in Explorer is
+/// enough, the watcher decodes it with no click involved — so the limits are not optional.
+/// The hand-written DIB path already caps its edges at `DIB_MAX_EDGE`; this is the same guard
+/// for the paths that go through the crate.
+fn open_bounded_image(path: &Path) -> Result<ImageReader<BufReader<File>>, String> {
+    let mut reader = ImageReader::open(path)
+        .map_err(|error| format!("Failed to open image: {error}"))?
+        .with_guessed_format()
+        .map_err(|error| format!("Failed to detect image format: {error}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+/// The directories whose files the renderer is allowed to name in a command.
+///
+/// Every path the renderer can legitimately hold points into one of these two: clipboard items
+/// live in the cache (images copied from Explorer are copied in by `image_item_from_file`), and
+/// pool images live in the defaults directory. Nothing else should ever arrive, so anything
+/// else is refused rather than acted on.
+fn renderer_path_allowed(app: &AppHandle, path: &Path) -> bool {
+    [cache_dir(app), default_images_dir(app)]
+        .into_iter()
+        .flatten()
+        .any(|dir| path_is_within(&dir, path))
 }
 
 fn is_image_path(path: &Path) -> bool {
@@ -723,6 +805,20 @@ fn image_item_from_rgba_with_timestamp(
     })
 }
 
+/// Cap a captured text item, cutting on a character boundary so the result stays valid UTF-8.
+fn truncate_clipboard_text(text: String) -> String {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text;
+    }
+    let mut end = MAX_TEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = text[..end].to_string();
+    truncated.push_str("\n… (truncated)");
+    truncated
+}
+
 fn text_item(sequence: u32, created_at: u128, text: String) -> Option<ClipboardItem> {
     if text.is_empty() {
         return None;
@@ -745,11 +841,7 @@ fn image_item_from_file(
     file_path: PathBuf,
     sequence: u32,
 ) -> Result<ClipboardItem, String> {
-    let reader = ImageReader::open(&file_path)
-        .map_err(|error| format!("Failed to open clipboard image file: {error}"))?
-        .with_guessed_format()
-        .map_err(|error| format!("Failed to detect clipboard image format: {error}"))?;
-    let dimensions = reader
+    let dimensions = open_bounded_image(&file_path)?
         .into_dimensions()
         .map_err(|error| format!("Failed to read clipboard image dimensions: {error}"))?;
     let metadata = fs::metadata(&file_path).ok();
@@ -759,9 +851,32 @@ fn image_item_from_file(
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
     let created_at = now_ms();
-    let thumbnail_path = save_thumbnail_from_file(app, &file_path, sequence, created_at)
+
+    // Copy the source into the cache and point the item at the copy. Referencing the original
+    // path meant every asset URL the webview built could name an arbitrary place on disk, which
+    // is why the asset protocol had to be scoped to the whole filesystem to work at all. With
+    // the bytes here instead, the scope is the two directories this app owns.
+    //
+    // It also makes a file-list image behave like every other history entry: it lives in the
+    // cache, so the startup wipe and the 96-file trim bound it, and it no longer outlives a
+    // restart just because the file it was copied from still exists.
+    let dir = cache_dir(app)?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Failed to create clipboard image cache: {error}"))?;
+    let extension = file_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("png")
+        .to_lowercase();
+    let cached_path = dir.join(format!("clip-file-{sequence}-{created_at}.{extension}"));
+    fs::copy(&file_path, &cached_path)
+        .map_err(|error| format!("Failed to cache clipboard image file: {error}"))?;
+
+    let thumbnail_path = save_thumbnail_from_file(app, &cached_path, sequence, created_at)
         .ok()
         .flatten();
+    // Keyed on the ORIGINAL path, so copying the same file twice still deduplicates — the
+    // cached copy has a fresh name every time and would not.
     let fingerprint = format!(
         "image-file:{}:{}:{}x{}",
         file_path.to_string_lossy(),
@@ -774,7 +889,7 @@ fn image_item_from_file(
         id: format!("{sequence}-{created_at}"),
         kind: "image".to_string(),
         text: None,
-        file_path: Some(file_path.to_string_lossy().to_string()),
+        file_path: Some(cached_path.to_string_lossy().to_string()),
         thumbnail_path,
         width: Some(dimensions.0),
         height: Some(dimensions.1),
@@ -826,6 +941,60 @@ impl Drop for ClipboardSession {
     fn drop(&mut self) {
         unsafe { CloseClipboard() };
     }
+}
+
+/// Resolve a named clipboard format to its per-session id. Registering a name that already
+/// exists returns the existing id, so this is safe to call on every revision.
+#[cfg(windows)]
+fn clipboard_format_id(name: &str) -> u32 {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+}
+
+/// Whether the current clipboard revision is marked "do not record" by its producer.
+///
+/// Password managers (KeePass, KeePassXC, Bitwarden, 1Password) and Windows' own clipboard
+/// history use these markers to keep a secret out of clipboard managers. Honouring them is
+/// what separates "records what I copy" from "records my passwords", and it has to happen
+/// before any read: everything downstream — the grid, the anchor hidden-history on disk, the
+/// temp file `open_text_in_editor` writes — assumes the item was allowed to be captured.
+///
+/// `None` means the clipboard could not be opened, so nothing is known yet. That is
+/// deliberately distinct from `Some(false)`: a privacy guard must fail closed, and the
+/// caller turns it into a retry rather than a capture.
+#[cfg(windows)]
+fn clipboard_marked_private() -> Option<bool> {
+    let _session = ClipboardSession::open()?;
+
+    for name in CLIPBOARD_EXCLUDE_MARKERS {
+        let format = clipboard_format_id(name);
+        if format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0 {
+            return Some(true);
+        }
+    }
+
+    let format = clipboard_format_id(CLIPBOARD_HISTORY_MARKER);
+    if format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0 {
+        let handle = unsafe { GetClipboardData(format) };
+        if !handle.is_null() && unsafe { GlobalSize(handle) } >= 4 {
+            let pointer = unsafe { GlobalLock(handle) } as *const u8;
+            if !pointer.is_null() {
+                let bytes = unsafe { std::slice::from_raw_parts(pointer, 4) };
+                let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                unsafe { GlobalUnlock(handle) };
+                if value == 0 {
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    Some(false)
+}
+
+#[cfg(not(windows))]
+fn clipboard_marked_private() -> Option<bool> {
+    Some(false)
 }
 
 #[cfg(windows)]
@@ -1045,6 +1214,17 @@ fn read_clipboard_dib() -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn read_clipboard_raw(app: &AppHandle, sequence: u32) -> ClipboardRead {
+    // Before anything is read: does the producer say this revision must not be recorded?
+    match clipboard_marked_private() {
+        // Marked private. The revision is genuinely finished with — `Nothing`, not
+        // `Unreadable`, so the recheck timer does not come back and capture it anyway.
+        Some(true) => return ClipboardRead::Nothing,
+        Some(false) => {}
+        // The clipboard was locked, so the markers could not be inspected. Never fall through
+        // to a capture on an unknown answer; let the caller retry the revision.
+        None => return ClipboardRead::Unreadable,
+    }
+
     let Ok(mut clipboard) = Clipboard::new() else {
         return ClipboardRead::Unreadable;
     };
@@ -1093,11 +1273,15 @@ fn read_clipboard_raw(app: &AppHandle, sequence: u32) -> ClipboardRead {
 
     match clipboard.get_text() {
         Ok(text) => {
-            if let Some(item) = text_item(sequence, created_at, text) {
+            // Capped here, at the one point text enters the app, so nothing downstream has to
+            // remember to do it — and so it is applied exactly once (`text_item` runs again on
+            // the way out of the worker and would otherwise append a second marker).
+            let text = truncate_clipboard_text(text);
+            if !text.is_empty() {
                 return ClipboardRead::Item(Box::new(RawClipboardItem::Text {
                     sequence,
                     created_at,
-                    text: item.text.unwrap_or_default(),
+                    text,
                 }));
             }
         }
@@ -1232,12 +1416,20 @@ fn capture_clipboard_revision(
 }
 
 #[cfg(windows)]
+/// State the listener window carries between messages.
+///
+/// The fields are `Cell`s and every entry point takes `&self` rather than `&mut self`. The
+/// context lives behind a raw pointer in `GWLP_USERDATA`, so it stays reachable for the whole
+/// time a handler runs: taking a `&mut` to it would be a second live mutable alias the moment
+/// anything re-entered the window procedure, which is undefined behaviour even though nothing
+/// on the current call path pumps messages. Interior mutability removes the hazard rather than
+/// relying on that staying true.
 struct ClipboardListenerContext {
     app: AppHandle,
     sender: mpsc::Sender<RawClipboardItem>,
-    last_sequence: u32,
+    last_sequence: Cell<u32>,
     /// How many times in a row we have rescheduled a read of the same unread revision.
-    recheck_rounds: u32,
+    recheck_rounds: Cell<u32>,
 }
 
 /// Run a capture and, if the clipboard was locked throughout, arrange to come back to it.
@@ -1247,26 +1439,28 @@ struct ClipboardListenerContext {
 /// one-shot timer on the listener window is what keeps that from happening, and it is only
 /// ever armed while a read is outstanding, so an idle app still costs nothing.
 #[cfg(windows)]
-fn capture_or_reschedule(hwnd: HWND, context: &mut ClipboardListenerContext) {
-    let settled = capture_clipboard_revision(
-        &context.app,
-        &context.sender,
-        &mut context.last_sequence,
-    );
+fn capture_or_reschedule(hwnd: HWND, context: &ClipboardListenerContext) {
+    // Read out, hand a plain `&mut` to the capture, write back. `capture_clipboard_revision`
+    // deliberately leaves the sequence alone when a revision is still unread, and storing
+    // whatever it left preserves exactly that.
+    let mut last_sequence = context.last_sequence.get();
+    let settled = capture_clipboard_revision(&context.app, &context.sender, &mut last_sequence);
+    context.last_sequence.set(last_sequence);
+
     if settled {
-        context.recheck_rounds = 0;
+        context.recheck_rounds.set(0);
         unsafe { KillTimer(hwnd, CLIPBOARD_RECHECK_TIMER_ID) };
         return;
     }
-    if context.recheck_rounds >= CLIPBOARD_RECHECK_MAX_ROUNDS {
+    if context.recheck_rounds.get() >= CLIPBOARD_RECHECK_MAX_ROUNDS {
         // Whoever holds the clipboard is not letting go. Stop retrying so the listener
         // thread is free for the next real change.
-        context.recheck_rounds = 0;
-        context.last_sequence = clipboard_sequence();
+        context.recheck_rounds.set(0);
+        context.last_sequence.set(clipboard_sequence());
         unsafe { KillTimer(hwnd, CLIPBOARD_RECHECK_TIMER_ID) };
         return;
     }
-    context.recheck_rounds += 1;
+    context.recheck_rounds.set(context.recheck_rounds.get() + 1);
     unsafe {
         SetTimer(
             hwnd,
@@ -1317,8 +1511,8 @@ fn clipboard_watch_loop(app: AppHandle, sender: mpsc::Sender<RawClipboardItem>) 
         let context = Box::new(ClipboardListenerContext {
             app,
             sender,
-            last_sequence: 0,
-            recheck_rounds: 0,
+            last_sequence: Cell::new(0),
+            recheck_rounds: Cell::new(0),
         });
         let context = Box::into_raw(context);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, context as isize);
@@ -1330,7 +1524,7 @@ fn clipboard_watch_loop(app: AppHandle, sender: mpsc::Sender<RawClipboardItem>) 
         }
 
         // Capture whatever is already on the clipboard at launch (no update event fires for it).
-        capture_or_reschedule(hwnd, &mut *context);
+        capture_or_reschedule(hwnd, &*context);
 
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
@@ -1353,8 +1547,8 @@ unsafe extern "system" fn clipboard_wndproc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             let context =
-                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ClipboardListenerContext;
-            if let Some(context) = context.as_mut() {
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ClipboardListenerContext;
+            if let Some(context) = context.as_ref() {
                 capture_or_reschedule(hwnd, context);
             }
             0
@@ -1363,8 +1557,8 @@ unsafe extern "system" fn clipboard_wndproc(
         WM_TIMER if wparam == CLIPBOARD_RECHECK_TIMER_ID => {
             KillTimer(hwnd, CLIPBOARD_RECHECK_TIMER_ID);
             let context =
-                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ClipboardListenerContext;
-            if let Some(context) = context.as_mut() {
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ClipboardListenerContext;
+            if let Some(context) = context.as_ref() {
                 capture_or_reschedule(hwnd, context);
             }
             0
@@ -1910,14 +2104,21 @@ fn save_hidden_history(app: AppHandle, items: Vec<ClipboardItem>) -> Result<(), 
     fs::write(path, data).map_err(|error| format!("Failed to save hidden history: {error}"))
 }
 
-/// Whether a saved history entry is still usable. An image entry points at a file in the
-/// clipboard cache, and that cache is wiped at startup and trimmed while running, so a saved
-/// entry easily outlives the file it names. Restoring one of those puts a tile in the grid
-/// that can never render and can never be copied back, so they are dropped on the way in.
-fn history_item_file_present(item: &ClipboardItem) -> bool {
+/// Whether a saved history entry is still worth restoring.
+///
+/// An image entry points at a file in the clipboard cache, and that cache is wiped at startup
+/// and trimmed while running, so a saved entry easily outlives the file it names. Restoring one
+/// of those puts a tile in the grid that can never render and can never be copied back, so they
+/// are dropped on the way in.
+///
+/// A text entry has no backing file, so nothing bounded its lifetime at all — this is the only
+/// place in the app where clipboard *text* survives a restart, and it survived indefinitely.
+/// It now expires, so a password that happened to be pushed out of the visible grid does not
+/// sit in the roaming profile for weeks.
+fn hidden_history_item_retained(item: &ClipboardItem, now: u128) -> bool {
     match item.file_path.as_deref() {
         Some(path) => Path::new(path).is_file(),
-        None => true,
+        None => now.saturating_sub(item.created_at) < HIDDEN_HISTORY_TEXT_TTL_MS,
     }
 }
 
@@ -1931,14 +2132,17 @@ fn load_hidden_history(app: AppHandle) -> Result<Vec<ClipboardItem>, String> {
         .map_err(|error| format!("Failed to read hidden history: {error}"))?;
     let items = serde_json::from_str::<Vec<ClipboardItem>>(&data)
         .map_err(|error| format!("Failed to parse hidden history: {error}"))?;
+    let now = now_ms();
     Ok(items
         .into_iter()
-        .filter(history_item_file_present)
+        .filter(|item| hidden_history_item_retained(item, now))
         .collect())
 }
 
-/// Drop saved hidden-history entries whose cached images are gone. Called right after the
-/// startup cache wipe, which is what orphans them in the first place.
+/// Drop saved hidden-history entries whose cached images are gone, and text entries past their
+/// expiry. Called right after the startup cache wipe, which is what orphans the image ones in
+/// the first place — and it also rewrites the file, so an expired text entry is removed from
+/// disk rather than merely filtered out on the way in.
 fn prune_hidden_history(app: &AppHandle) {
     let Ok(path) = hidden_history_path(app) else {
         return;
@@ -1954,9 +2158,10 @@ fn prune_hidden_history(app: &AppHandle) {
         return;
     };
     let total = items.len();
+    let now = now_ms();
     let kept: Vec<ClipboardItem> = items
         .into_iter()
-        .filter(history_item_file_present)
+        .filter(|item| hidden_history_item_retained(item, now))
         .collect();
     if kept.len() == total {
         return;
@@ -1987,7 +2192,14 @@ fn copy_item_to_clipboard(
             None => Err("No text content was supplied.".to_string()),
         },
         "image" => match file_path {
-            Some(file_path) => copy_image_to_clipboard(Path::new(&file_path)),
+            Some(file_path) => {
+                let path = PathBuf::from(&file_path);
+                if renderer_path_allowed(&app, &path) {
+                    copy_image_to_clipboard(&path)
+                } else {
+                    Err("Refusing to read an image outside the app's own directories.".to_string())
+                }
+            }
             None => Err("No image path was supplied.".to_string()),
         },
         _ => Err("Unsupported clipboard item type.".to_string()),
@@ -2007,10 +2219,12 @@ fn copy_item_to_clipboard(
 #[tauri::command]
 fn save_image_as_default(app: AppHandle, file_path: String) -> Result<String, String> {
     let source = PathBuf::from(file_path);
-    let image = ImageReader::open(&source)
-        .map_err(|error| format!("Failed to open image: {error}"))?
-        .with_guessed_format()
-        .map_err(|error| format!("Failed to detect image format: {error}"))?
+    // Only ever called with the path of an item already in the grid, so it never legitimately
+    // names anything outside the app's own directories.
+    if !renderer_path_allowed(&app, &source) {
+        return Err("Refusing to read an image outside the app's own directories.".to_string());
+    }
+    let image = open_bounded_image(&source)?
         .decode()
         .map_err(|error| format!("Failed to decode image: {error}"))?
         .to_rgba8();
@@ -2068,6 +2282,19 @@ fn add_default_image(app: AppHandle, file_path: String) -> Result<String, String
     if !source.is_file() || !is_image_path(&source) {
         return Err("Selected file is not a supported image.".to_string());
     }
+    // This one does legitimately take a path from outside the app — it is what the file dialog
+    // returns — so instead of a location check it gets a size ceiling and a header check.
+    // Reading the dimensions decodes no pixels, so an oversized or malformed file is rejected
+    // before it is copied into a directory the app then enumerates and renders.
+    let size = fs::metadata(&source)
+        .map_err(|error| format!("Failed to read image: {error}"))?
+        .len();
+    if size > MAX_POOL_IMAGE_BYTES {
+        return Err("Selected image is too large.".to_string());
+    }
+    open_bounded_image(&source)?
+        .into_dimensions()
+        .map_err(|error| format!("Failed to read image dimensions: {error}"))?;
     let dir = default_images_dir(&app)?;
     fs::create_dir_all(&dir)
         .map_err(|error| format!("Failed to create default image directory: {error}"))?;
@@ -2204,6 +2431,12 @@ async fn open_image_window(
     natural_w: f64,
     natural_h: f64,
 ) -> Result<(), String> {
+    // The new window renders this path through the asset protocol, so check it before any of
+    // the geometry work below.
+    if !renderer_path_allowed(&app, Path::new(&path)) {
+        return Err("Refusing to open an image outside the app's own directories.".to_string());
+    }
+
     let scale = window
         .scale_factor()
         .map_err(|error| format!("Failed to read scale factor: {error}"))?;
@@ -2291,9 +2524,7 @@ async fn open_image_window(
     // Must match the main window's `additionalBrowserArgs` (see tauri.conf.json):
     // WebView2 shares one environment per unique arg set across the whole process, so
     // a second webview with different args fails to initialize and comes up blank.
-    .additional_browser_args(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu",
-    )
+    .additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI --disable-gpu")
     .build()
     .map_err(|error| format!("Failed to build image window: {error}"))?;
 
@@ -2353,7 +2584,7 @@ fn open_text_in_editor(text: String) -> Result<(), String> {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     let hash = hasher.finish();
-    let dir = std::env::temp_dir().join("clipboard-manager-text");
+    let dir = text_editor_temp_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("Failed to create temp dir: {error}"))?;
     let path = dir.join(format!("clip-{hash:016x}.txt"));
     fs::write(&path, text.as_bytes())
@@ -2400,6 +2631,25 @@ fn open_path_in_default_app(_path: &Path) -> Result<(), String> {
     Err("Opening the default text editor is only supported on Windows.".to_string())
 }
 
+/// Grant the webview asset-protocol access to exactly the two directories this app owns.
+///
+/// The config ships an empty scope; this is the whole allowlist. It replaces a `"**"` scope,
+/// which let the webview fetch any file the user could read and so contributed nothing. Naming
+/// the directories in Rust rather than as `$APPCACHE`-style patterns in the config keeps the
+/// scope and the code that writes into these directories reading from one source.
+///
+/// The `create_dir_all` calls are load-bearing, not tidiness: `allow_directory` also records
+/// the *canonicalized* form of the pattern, and a directory that does not exist canonicalizes
+/// to nothing — while every scope check canonicalizes the path it is given. A missing directory
+/// here means no pattern to match and every image silently failing to render. `clean_history_cache`
+/// has just deleted the cache directory, which is exactly the case in point.
+fn allow_asset_directories(app: &AppHandle) {
+    for dir in [cache_dir(app), default_images_dir(app)].into_iter().flatten() {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.asset_protocol_scope().allow_directory(&dir, true);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2430,6 +2680,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             clean_history_cache(app.handle());
+            allow_asset_directories(app.handle());
             prune_hidden_history(app.handle());
             start_clipboard_watcher(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
