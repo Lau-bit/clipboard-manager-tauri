@@ -76,6 +76,7 @@ window.clipboardAPI = {
     return Array.isArray(selected) ? selected[0] || null : selected;
   },
   minimize: () => invoke('window_minimize'),
+  minimizeAllImageWindows: () => invoke('minimize_all_image_windows'),
   close: () => invoke('window_close'),
   show: () => invoke('window_show'),
   startWindowDrag: () => invoke('window_start_drag'),

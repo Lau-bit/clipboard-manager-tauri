@@ -7,6 +7,10 @@ const btnDrag = document.getElementById('btn-drag');
 const contextMenu = document.getElementById('context-menu');
 const menuCopy = document.getElementById('menu-copy');
 const menuClose = document.getElementById('menu-close');
+const btnMinimize = document.getElementById('btn-minimize');
+const btnMinimizeAll = document.getElementById('btn-minimize-all');
+const menuMinimize = document.getElementById('menu-minimize');
+const menuMinimizeAll = document.getElementById('menu-minimize-all');
 
 let currentPath = null;
 let keepVisiblePinned = false;
@@ -77,6 +81,24 @@ async function init() {
 
 function closeWindow() {
   window.clipboardAPI.close().catch(() => window.close());
+}
+
+// The controls are hover-revealed; drop any drag pin so they don't come back already showing
+// when the window is restored from the taskbar.
+function releaseControls() {
+  keepVisiblePinned = false;
+  closeZone.classList.remove('keep-visible');
+  closeContextMenu();
+}
+
+function minimizeWindow() {
+  releaseControls();
+  window.clipboardAPI.minimize().catch(error => console.error(error));
+}
+
+function minimizeAllImages() {
+  releaseControls();
+  window.clipboardAPI.minimizeAllImageWindows().catch(error => console.error(error));
 }
 
 function copyImage() {
@@ -172,6 +194,8 @@ img.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 btnClose.addEventListener('click', closeWindow);
+btnMinimize.addEventListener('click', minimizeWindow);
+btnMinimizeAll.addEventListener('click', minimizeAllImages);
 btnDrag.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   closeContextMenu();
@@ -217,6 +241,9 @@ menuCopy.addEventListener('click', () => {
   copyImage();
 });
 
+menuMinimize.addEventListener('click', minimizeWindow);
+menuMinimizeAll.addEventListener('click', minimizeAllImages);
+
 menuClose.addEventListener('click', () => {
   closeContextMenu();
   closeWindow();
@@ -234,6 +261,15 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Delete') {
     e.preventDefault();
     closeWindow();
+    return;
+  }
+  if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (e.shiftKey) {
+      minimizeAllImages();
+    } else {
+      minimizeWindow();
+    }
     return;
   }
   if (e.key === 'c' || e.key === 'C') {

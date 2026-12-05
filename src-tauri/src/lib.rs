@@ -2377,6 +2377,18 @@ fn window_minimize(window: WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|error| error.to_string())
 }
 
+/// Minimize every floating image window (labels `image-*`). They are not skip-taskbar, so each
+/// one stays reachable from the taskbar afterwards.
+#[tauri::command]
+fn minimize_all_image_windows(app: AppHandle) -> Result<(), String> {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("image-") {
+            let _ = window.minimize();
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn window_close(window: WebviewWindow) -> Result<(), String> {
     window.close().map_err(|error| error.to_string())
@@ -2757,6 +2769,7 @@ pub fn run() {
             list_default_images,
             load_hidden_history,
             load_settings,
+            minimize_all_image_windows,
             open_image_window,
             open_text_in_editor,
             paste_default_image,

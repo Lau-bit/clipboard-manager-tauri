@@ -46,7 +46,7 @@ body.load-error #image {
   position: absolute;
   top: 0;
   right: 0;
-  width: 110px;
+  width: 170px;
   height: 64px;
   display: flex;
   align-items: flex-start;
@@ -77,6 +77,17 @@ body.load-error #image {
   background: #c42b1c;
   border-color: #c42b1c;
   color: #fff;
+}
+
+#close-zone .btn-minimize:hover {
+  background: rgba(60, 60, 60, 0.95);
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #fff;
+}
+
+#btn-minimize-all {
+  font-size: 15px;
+  line-height: 1;
 }
 
 #btn-drag {
