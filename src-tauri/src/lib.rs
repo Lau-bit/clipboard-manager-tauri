@@ -326,6 +326,11 @@ struct Settings {
     // size, where 100 is "True size" (native pixels). Always clamped to fit the monitor.
     #[serde(default = "default_opened_image_size")]
     opened_image_size: i32,
+    // Whether floating image windows stay above other windows. One app-wide choice: toggling it
+    // from any image window's menu applies to every open image window and to each new one, and
+    // it survives restarts. Backend-owned (see `save_settings`).
+    #[serde(default = "default_true")]
+    image_windows_always_on_top: bool,
     dual_displayers: bool,
     active_displayer: usize,
     max_history: usize,
@@ -368,6 +373,7 @@ impl Default for Settings {
             history_columns: HISTORY_COLUMNS_DEFAULT,
             displayers_enabled: true,
             opened_image_size: OPENED_IMAGE_SIZE_DEFAULT,
+            image_windows_always_on_top: true,
             dual_displayers: false,
             active_displayer: 0,
             max_history: HISTORY_LIMIT,
@@ -1893,7 +1899,20 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String>
     // the whole settings object on every toggle, so carry the stored value over whatever it
     // sent — otherwise a settings load that fell back to defaults would quietly null the home
     // out on the next checkbox click, which is the same class of bug this key exists to fix.
-    settings.window_default = load_settings_inner(&app).window_default;
+    //
+    // The last-left record is backend-owned for the same reason: its writers are
+    // `persist_window_state_inner` (drag end, close, the explicit commands) and nothing in the
+    // frontend. The renderer loads `settings.window` once at startup and never refreshes it, so
+    // taking it from the payload wrote the STARTUP position back over every later drag on any
+    // settings save — 33 call sites, plus the `beforeunload` save that lands just after the
+    // close-time persist. Measured 2026-12-08: a window dragged to the secondary monitor
+    // relaunched on the primary, where it had started.
+    let stored = load_settings_inner(&app);
+    settings.window_default = stored.window_default;
+    settings.window = stored.window;
+    // Toggled only from image windows (`toggle_image_windows_always_on_top`), so the main
+    // window's startup copy of it is just as stale as its `window`.
+    settings.image_windows_always_on_top = stored.image_windows_always_on_top;
     save_settings_inner(&app, &settings)?;
     Ok(settings)
 }
@@ -2389,6 +2408,27 @@ fn minimize_all_image_windows(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Flip the app-wide "image windows always on top" choice, persist it, and apply it to every
+/// open floating image window (labels `image-*`). Returns the new state.
+#[tauri::command]
+fn toggle_image_windows_always_on_top(app: AppHandle) -> Result<bool, String> {
+    let mut settings = load_settings_inner(&app);
+    settings.image_windows_always_on_top = !settings.image_windows_always_on_top;
+    save_settings_inner(&app, &settings)?;
+    let on_top = settings.image_windows_always_on_top;
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("image-") {
+            let _ = window.set_always_on_top(on_top);
+        }
+    }
+    Ok(on_top)
+}
+
+#[tauri::command]
+fn get_image_windows_always_on_top(app: AppHandle) -> bool {
+    load_settings_inner(&app).image_windows_always_on_top
+}
+
 #[tauri::command]
 fn window_close(window: WebviewWindow) -> Result<(), String> {
     window.close().map_err(|error| error.to_string())
@@ -2531,7 +2571,7 @@ async fn open_image_window(
     .decorations(false)
     .resizable(true)
     .shadow(true)
-    .always_on_top(true)
+    .always_on_top(load_settings_inner(&app).image_windows_always_on_top)
     .background_color(Color(11, 11, 11, 255))
     // Must match the main window's `additionalBrowserArgs` (see tauri.conf.json):
     // WebView2 shares one environment per unique arg set across the whole process, so
@@ -2769,6 +2809,7 @@ pub fn run() {
             list_default_images,
             load_hidden_history,
             load_settings,
+            get_image_windows_always_on_top,
             minimize_all_image_windows,
             open_image_window,
             open_text_in_editor,
@@ -2780,6 +2821,7 @@ pub fn run() {
             save_settings,
             save_window_state,
             set_displayers_enabled_window_constraint,
+            toggle_image_windows_always_on_top,
             window_close,
             window_minimize,
             window_show,

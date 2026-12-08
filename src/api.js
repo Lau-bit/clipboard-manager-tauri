@@ -77,6 +77,8 @@ window.clipboardAPI = {
   },
   minimize: () => invoke('window_minimize'),
   minimizeAllImageWindows: () => invoke('minimize_all_image_windows'),
+  toggleImageWindowsAlwaysOnTop: () => invoke('toggle_image_windows_always_on_top'),
+  getImageWindowsAlwaysOnTop: () => invoke('get_image_windows_always_on_top'),
   close: () => invoke('window_close'),
   show: () => invoke('window_show'),
   startWindowDrag: () => invoke('window_start_drag'),

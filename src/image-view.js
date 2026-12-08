@@ -8,7 +8,7 @@ const contextMenu = document.getElementById('context-menu');
 const menuCopy = document.getElementById('menu-copy');
 const menuClose = document.getElementById('menu-close');
 const btnMinimize = document.getElementById('btn-minimize');
-const btnMinimizeAll = document.getElementById('btn-minimize-all');
+const menuAlwaysOnTop = document.getElementById('menu-always-on-top');
 const menuMinimize = document.getElementById('menu-minimize');
 const menuMinimizeAll = document.getElementById('menu-minimize-all');
 
@@ -73,6 +73,7 @@ async function init() {
       return;
     }
     img.src = window.clipboardAPI.assetUrl(currentPath);
+    refreshAlwaysOnTop();
   } catch (error) {
     console.error('Failed to load image:', error);
     showError('Failed to load image.');
@@ -101,12 +102,34 @@ function minimizeAllImages() {
   window.clipboardAPI.minimizeAllImageWindows().catch(error => console.error(error));
 }
 
+// "Always on top" is one app-wide, persisted choice shared by every image window. Another image
+// window can change it while this one sits open, so the check mark is re-read from the backend
+// each time the menu opens rather than trusted from this window's last toggle.
+function renderAlwaysOnTop(onTop) {
+  menuAlwaysOnTop.setAttribute('aria-checked', String(onTop));
+  menuAlwaysOnTop.classList.toggle('checked', onTop);
+}
+
+function refreshAlwaysOnTop() {
+  window.clipboardAPI.getImageWindowsAlwaysOnTop()
+    .then(renderAlwaysOnTop)
+    .catch(() => {});
+}
+
+function toggleAlwaysOnTop() {
+  closeContextMenu();
+  window.clipboardAPI.toggleImageWindowsAlwaysOnTop()
+    .then(renderAlwaysOnTop)
+    .catch(error => console.error(error));
+}
+
 function copyImage() {
   if (!currentPath) return;
   window.clipboardAPI.copyItem({ kind: 'image', filePath: currentPath }).catch(error => console.error(error));
 }
 
 function openContextMenu(x, y) {
+  refreshAlwaysOnTop();
   contextMenu.classList.add('open');
   const maxX = window.innerWidth - contextMenu.offsetWidth - 4;
   const maxY = window.innerHeight - contextMenu.offsetHeight - 4;
@@ -195,7 +218,6 @@ img.addEventListener('wheel', (e) => {
 
 btnClose.addEventListener('click', closeWindow);
 btnMinimize.addEventListener('click', minimizeWindow);
-btnMinimizeAll.addEventListener('click', minimizeAllImages);
 btnDrag.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   closeContextMenu();
@@ -241,6 +263,7 @@ menuCopy.addEventListener('click', () => {
   copyImage();
 });
 
+menuAlwaysOnTop.addEventListener('click', toggleAlwaysOnTop);
 menuMinimize.addEventListener('click', minimizeWindow);
 menuMinimizeAll.addEventListener('click', minimizeAllImages);
 

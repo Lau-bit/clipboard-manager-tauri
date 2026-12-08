@@ -85,11 +85,6 @@ body.load-error #image {
   color: #fff;
 }
 
-#btn-minimize-all {
-  font-size: 15px;
-  line-height: 1;
-}
-
 #btn-drag {
   cursor: move;
   letter-spacing: -2px;
@@ -129,6 +124,18 @@ body.load-error #image {
   padding: 7px 10px;
   border-radius: 4px;
   cursor: pointer;
+}
+
+#context-menu #menu-always-on-top {
+  padding-left: 24px;
+  position: relative;
+}
+
+#menu-always-on-top.checked::before {
+  content: "\2713";
+  position: absolute;
+  left: 8px;
+  color: #eee;
 }
 
 #context-menu button:hover {
