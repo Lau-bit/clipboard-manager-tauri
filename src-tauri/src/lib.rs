@@ -2470,8 +2470,149 @@ fn register_owner_cascade_close(app: &AppHandle, owner_label: &str) {
     }
 }
 
+/// A rectangle in logical screen coordinates, used to place floating image windows.
+#[derive(Clone, Copy, Debug)]
+struct FloatRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl FloatRect {
+    fn right(&self) -> f64 {
+        self.x + self.w
+    }
+
+    fn bottom(&self) -> f64 {
+        self.y + self.h
+    }
+
+    fn intersects(&self, other: &FloatRect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
+    /// Gap between two rectangles (0 when they touch or overlap).
+    fn distance_to(&self, other: &FloatRect) -> f64 {
+        let dx = (other.x - self.right()).max(self.x - other.right()).max(0.0);
+        let dy = (other.y - self.bottom()).max(self.y - other.bottom()).max(0.0);
+        dx.hypot(dy)
+    }
+}
+
+/// The monitor's work area (minus the taskbar) in logical coordinates.
+fn monitor_work_rect(monitor: &tauri::Monitor) -> FloatRect {
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area();
+    FloatRect {
+        x: f64::from(work.position.x) / scale,
+        y: f64::from(work.position.y) / scale,
+        w: f64::from(work.size.width) / scale,
+        h: f64::from(work.size.height) / scale,
+    }
+}
+
+/// Where to put a `width`×`height` image window inside `work` without covering `owner`.
+/// Tries the strips right of, left of, below and above the owner, takes the one that shows
+/// the image largest (shrinking it, aspect kept, when the strip is too small), and on a tie
+/// the side nearest the cursor. Returns the fit (1.0 = unshrunk) and the window's position
+/// and (possibly shrunk) size.
+fn place_outside_owner(
+    owner: &FloatRect,
+    work: &FloatRect,
+    cursor_x: f64,
+    cursor_y: f64,
+    width: f64,
+    height: f64,
+) -> Option<(f64, FloatRect)> {
+    // Space between the owner and the new window, and the undecorated window's invisible
+    // resize frame (outer size exceeds the inner size we set by ~18x10 physical px).
+    const GAP: f64 = 8.0;
+    const FRAME_W: f64 = 16.0;
+    const FRAME_H: f64 = 10.0;
+
+    if !owner.intersects(work) {
+        // The owner is on another monitor: this whole work area is free.
+        let fit = ((work.w - FRAME_W) / width)
+            .min((work.h - FRAME_H) / height)
+            .min(1.0);
+        if fit <= 0.0 {
+            return None;
+        }
+        let (w, h) = (width * fit, height * fit);
+        return Some((
+            fit,
+            FloatRect {
+                x: work.x + (work.w - w) / 2.0,
+                y: work.y + (work.h - h) / 2.0,
+                w,
+                h,
+            },
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Side {
+        Right,
+        Left,
+        Below,
+        Above,
+    }
+    let strips = [
+        (Side::Right, owner.right() + GAP, work.right(), (cursor_x - owner.right()).abs()),
+        (Side::Left, work.x, owner.x - GAP, (cursor_x - owner.x).abs()),
+        (Side::Below, owner.bottom() + GAP, work.bottom(), (cursor_y - owner.bottom()).abs()),
+        (Side::Above, work.y, owner.y - GAP, (cursor_y - owner.y).abs()),
+    ];
+
+    let mut best: Option<(f64, f64, FloatRect)> = None;
+    for (side, start, end, cursor_distance) in strips {
+        let (strip_w, strip_h) = match side {
+            Side::Right | Side::Left => (end - start, work.h),
+            Side::Below | Side::Above => (work.w, end - start),
+        };
+        let fit = ((strip_w - FRAME_W) / width)
+            .min((strip_h - FRAME_H) / height)
+            .min(1.0);
+        if fit <= 0.0 {
+            continue;
+        }
+        let (w, h) = (width * fit, height * fit);
+        let footprint_w = w + FRAME_W;
+        let footprint_h = h + FRAME_H;
+        let rect = match side {
+            Side::Right | Side::Left => FloatRect {
+                x: if matches!(side, Side::Right) { start } else { end - footprint_w },
+                y: (cursor_y - h / 2.0).max(work.y).min(work.bottom() - footprint_h),
+                w,
+                h,
+            },
+            Side::Below | Side::Above => FloatRect {
+                x: (cursor_x - w / 2.0).max(work.x).min(work.right() - footprint_w),
+                y: if matches!(side, Side::Below) { start } else { end - footprint_h },
+                w,
+                h,
+            },
+        };
+        let better = match best {
+            None => true,
+            Some((best_fit, best_distance, _)) => {
+                fit > best_fit + 1e-6
+                    || ((fit - best_fit).abs() <= 1e-6 && cursor_distance < best_distance)
+            }
+        };
+        if better {
+            best = Some((fit, cursor_distance, rect));
+        }
+    }
+    best.map(|(fit, _, rect)| (fit, rect))
+}
+
 /// Open a clipboard image in its own borderless floating window, sized to fit the image
-/// within the monitor and centered on the double-clicked thumbnail.
+/// within the monitor and placed beside (not on top of) the window it was opened from.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn open_image_window(
@@ -2538,18 +2679,72 @@ async fn open_image_window(
         desired.min(avail_w / nat_w).min(avail_h / nat_h)
     };
 
-    let width = (nat_w * size_scale).max(MIN_WIDTH.min(avail_w));
-    let height = (nat_h * size_scale).max(MIN_HEIGHT.min(avail_h));
+    let mut width = (nat_w * size_scale).max(MIN_WIDTH.min(avail_w));
+    let mut height = (nat_h * size_scale).max(MIN_HEIGHT.min(avail_h));
 
-    // Place the left edge slightly left of the cursor so the pointer lands just inside the
-    // window's draggable edge band — ready to drag immediately. Vertically centered; clamped
-    // to the monitor.
-    let target_x = (cursor_screen_x - CURSOR_GAP)
-        .max(monitor_x)
-        .min(monitor_x + monitor_w - width);
-    let target_y = (cursor_screen_y - height / 2.0)
-        .max(monitor_y)
-        .min(monitor_y + monitor_h - height);
+    // Open OUTSIDE the clipboard manager, so its grid stays clickable for the next item.
+    let owner_size = window
+        .outer_size()
+        .map_err(|error| format!("Failed to read window size: {error}"))?;
+    let owner_rect = FloatRect {
+        x: owner_x,
+        y: owner_y,
+        w: f64::from(owner_size.width) / scale,
+        h: f64::from(owner_size.height) / scale,
+    };
+    let current_work = monitor_work_rect(&monitor);
+    let mut other_works: Vec<FloatRect> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .filter(|other| other.position() != monitor.position())
+        .map(monitor_work_rect)
+        .collect();
+    // Nearest monitor first, should the current one have no room beside the owner.
+    other_works.sort_by(|a, b| {
+        a.distance_to(&owner_rect)
+            .partial_cmp(&b.distance_to(&owner_rect))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Stay on the owner's monitor unless the room beside it would shrink the image below
+    // half size; then take whichever monitor shows it largest (nearest wins a tie).
+    const STAY_ON_MONITOR_FIT: f64 = 0.5;
+    let candidates: Vec<(f64, FloatRect)> = std::iter::once(current_work)
+        .chain(other_works)
+        .filter_map(|work| {
+            place_outside_owner(&owner_rect, &work, cursor_screen_x, cursor_screen_y, width, height)
+                .filter(|(_, p)| p.w >= MIN_WIDTH.min(width) && p.h >= MIN_HEIGHT.min(height))
+        })
+        .collect();
+    let placement = match candidates.first() {
+        Some(&(fit, rect)) if fit >= STAY_ON_MONITOR_FIT => Some(rect),
+        _ => candidates
+            .iter()
+            .fold(None::<(f64, FloatRect)>, |best, &(fit, rect)| match best {
+                Some((best_fit, _)) if best_fit >= fit - 1e-6 => best,
+                _ => Some((fit, rect)),
+            })
+            .map(|(_, rect)| rect),
+    };
+
+    let (target_x, target_y) = if let Some(placement) = placement {
+        width = placement.w;
+        height = placement.h;
+        (placement.x, placement.y)
+    } else {
+        // No room anywhere outside the owner (e.g. it is maximized on the only monitor): fall
+        // back to opening at the cursor. The left edge sits slightly left of the pointer so it
+        // lands inside the draggable edge band; vertically centered; clamped to the monitor.
+        (
+            (cursor_screen_x - CURSOR_GAP)
+                .max(monitor_x)
+                .min(monitor_x + monitor_w - width),
+            (cursor_screen_y - height / 2.0)
+                .max(monitor_y)
+                .min(monitor_y + monitor_h - height),
+        )
+    };
 
     let state = app.state::<AppState>();
     let window_id = state.image_window_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2839,4 +3034,65 @@ pub fn run() {
                 std::process::exit(0);
             }
         });
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{place_outside_owner, FloatRect};
+
+    const WORK: FloatRect = FloatRect { x: 0.0, y: 0.0, w: 1536.0, h: 824.0 };
+
+    fn clear_of(owner: &FloatRect, placed: &FloatRect) -> bool {
+        // The window's real footprint includes the invisible resize frame.
+        let footprint = FloatRect { x: placed.x, y: placed.y, w: placed.w + 16.0, h: placed.h + 10.0 };
+        !owner.intersects(&footprint)
+    }
+
+    fn inside(work: &FloatRect, placed: &FloatRect) -> bool {
+        placed.x >= work.x
+            && placed.y >= work.y
+            && placed.x + placed.w + 16.0 <= work.right() + 1e-6
+            && placed.y + placed.h + 10.0 <= work.bottom() + 1e-6
+    }
+
+    #[test]
+    fn opens_on_the_roomier_side_unshrunk() {
+        let owner = FloatRect { x: 100.0, y: 100.0, w: 500.0, h: 600.0 };
+        let (fit, placed) = place_outside_owner(&owner, &WORK, 300.0, 300.0, 600.0, 400.0).unwrap();
+        assert_eq!(fit, 1.0);
+        assert!(placed.x >= owner.right(), "expected right side, got {placed:?}");
+        assert!(clear_of(&owner, &placed) && inside(&WORK, &placed));
+    }
+
+    #[test]
+    fn owner_on_the_right_opens_left() {
+        let owner = FloatRect { x: 900.0, y: 50.0, w: 600.0, h: 700.0 };
+        let (fit, placed) = place_outside_owner(&owner, &WORK, 1000.0, 400.0, 500.0, 300.0).unwrap();
+        assert_eq!(fit, 1.0);
+        assert!(placed.x + placed.w <= owner.x, "expected left side, got {placed:?}");
+        assert!(clear_of(&owner, &placed) && inside(&WORK, &placed));
+    }
+
+    #[test]
+    fn shrinks_to_fit_beside_a_centered_owner() {
+        let owner = FloatRect { x: 500.0, y: 100.0, w: 536.0, h: 600.0 };
+        let (fit, placed) = place_outside_owner(&owner, &WORK, 700.0, 400.0, 1000.0, 700.0).unwrap();
+        assert!(fit < 1.0);
+        assert!((placed.w / placed.h - 1000.0 / 700.0).abs() < 1e-9, "aspect kept");
+        assert!(clear_of(&owner, &placed) && inside(&WORK, &placed));
+    }
+
+    #[test]
+    fn maximized_owner_leaves_no_room() {
+        assert!(place_outside_owner(&WORK, &WORK, 500.0, 500.0, 400.0, 300.0).is_none());
+    }
+
+    #[test]
+    fn other_monitor_is_wholly_free() {
+        let other = FloatRect { x: -1920.0, y: 0.0, w: 1920.0, h: 1040.0 };
+        let owner = FloatRect { x: 0.0, y: 0.0, w: 1536.0, h: 824.0 };
+        let (fit, placed) = place_outside_owner(&owner, &other, 500.0, 500.0, 800.0, 600.0).unwrap();
+        assert_eq!(fit, 1.0);
+        assert!(inside(&other, &placed));
+    }
 }

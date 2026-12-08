@@ -217,7 +217,11 @@ img.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 btnClose.addEventListener('click', closeWindow);
-btnMinimize.addEventListener('click', minimizeWindow);
+// Shift+click or Ctrl+click on the minimize button minimizes every floating image window.
+btnMinimize.addEventListener('click', (e) => {
+  if (e.shiftKey || e.ctrlKey || e.metaKey) minimizeAllImages();
+  else minimizeWindow();
+});
 btnDrag.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   closeContextMenu();
