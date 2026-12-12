@@ -930,6 +930,86 @@ body.previews-fill .history-thumb {
   background: rgba(38, 38, 38, 0.86);
 }
 
+/* "Hide clipboard items" cover. Purely visual: capture, history and the displayers keep
+   updating underneath. The items themselves go visibility:hidden (not just painted over) so
+   nothing leaks through hover tooltips, and the cover takes the pointer instead. */
+#btn-cover-items {
+  position: absolute;
+  right: 39px;
+  bottom: 7px;
+  z-index: 4;
+  width: 28px;
+  height: 24px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  background: rgba(8, 8, 8, 0.64);
+  color: #686868;
+  backdrop-filter: blur(6px);
+  cursor: pointer;
+}
+
+#btn-cover-items:hover {
+  color: #e8e8e8;
+  background: rgba(38, 38, 38, 0.86);
+}
+
+/* Mirrored with anchors showing, the anchor column sits on the RIGHT, under these buttons —
+   where they covered its tiles and its own ↺. Keep them inside the history grid instead. */
+body.mirrored.anchors-visible #btn-clear {
+  right: calc(33.3333% + 7px);
+}
+
+body.mirrored.anchors-visible #btn-cover-items {
+  right: calc(33.3333% + 39px);
+}
+
+body.items-covered #btn-cover-items {
+  color: #e9fffd;
+  border-color: rgba(46, 215, 210, 0.55);
+  background: rgba(27, 56, 55, 0.9);
+}
+
+#items-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: none;
+  place-items: center;
+  color: #3a3a3a;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: repeating-linear-gradient(45deg, #111111, #111111 8px, #141414 8px, #141414 16px);
+}
+
+body.items-covered #items-cover {
+  display: grid;
+}
+
+body.anchors-visible #items-cover {
+  left: 33.3333%;
+}
+
+body.mirrored.anchors-visible #items-cover {
+  left: 0;
+  right: 33.3333%;
+}
+
+body.items-covered #history-grid,
+body.items-covered #empty-history,
+body.items-covered .displayer-content {
+  visibility: hidden;
+}
+
+/* Displayer tools (copy / settings) sit at z-index 2 and stay usable above this. */
+body.items-covered .displayer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: repeating-linear-gradient(45deg, #151515, #151515 8px, #181818 8px, #181818 16px);
+}
+
 #empty-history {
   position: absolute;
   inset: 0;

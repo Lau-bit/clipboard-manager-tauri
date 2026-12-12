@@ -123,9 +123,24 @@ function toggleAlwaysOnTop() {
     .catch(error => console.error(error));
 }
 
+const toast = document.getElementById('toast');
+let toastTimer = null;
+
+function showToast(message) {
+  clearTimeout(toastTimer);
+  toast.textContent = message;
+  toast.classList.add('visible');
+  toastTimer = setTimeout(() => toast.classList.remove('visible'), 1300);
+}
+
 function copyImage() {
   if (!currentPath) return;
-  window.clipboardAPI.copyItem({ kind: 'image', filePath: currentPath }).catch(error => console.error(error));
+  window.clipboardAPI.copyItem({ kind: 'image', filePath: currentPath })
+    .then(() => showToast('Copied'))
+    .catch(error => {
+      console.error(error);
+      showToast('Could not copy');
+    });
 }
 
 function openContextMenu(x, y) {

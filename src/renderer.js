@@ -8,8 +8,7 @@ const CLIPBOARD_FALLBACK_POLL_MS = 5000;
 // If a drain has been "in flight" longer than this, its await was almost certainly frozen by a
 // WebView2 suspend / sleep-wake and will never settle; the guard is treated as stale so a new
 // drain can proceed. Must comfortably exceed any real drain (a single fast IPC round-trip).
-const DRAIN_STUCK_MS = 8000;
-// Number of distinct abstract-shape styles to cycle tiles through. Anchors themselves
+const DRAIN_STUCK_MS = 8000;// Number of distinct abstract-shape styles to cycle tiles through. Anchors themselves
 // are unlimited; this only controls the visual variety of the generated shapes.
 const ANCHOR_SHAPE_VARIANTS = 6;
 const DEFAULT_ANCHOR_COUNT = 6;
@@ -110,6 +109,7 @@ const els = {
   anchorColumn: document.getElementById('anchor-column'),
   anchorGrid: document.getElementById('anchor-grid'),
   btnClear: document.getElementById('btn-clear'),
+  btnCoverItems: document.getElementById('btn-cover-items'),
   btnClearAnchors: document.getElementById('btn-clear-anchors'),
   contextMenu: document.getElementById('context-menu'),
   imagePicker: document.getElementById('image-picker'),
@@ -366,9 +366,18 @@ function showToast(message) {
   state.toastTimer = setTimeout(() => els.toast.classList.remove('visible'), 1300);
 }
 
+// Settings the BACKEND owns: save_settings carries them over from disk whatever we send, and
+// they change from outside this renderer (drag end, the image windows' menu).
+const BACKEND_OWNED_SETTINGS = ['window', 'windowDefault', 'imageWindowsAlwaysOnTop'];
+
 async function saveSettings() {
-  state.settings = await window.clipboardAPI.saveSettings(state.settings);
-  state.settings = normalizeSettings(state.settings);
+  const saved = await window.clipboardAPI.saveSettings(state.settings);
+  // Take only the backend-owned keys from the reply. Replacing the whole object with it used
+  // to revert any edit made while the save was in flight — the tail of an anchor title typed
+  // during the round trip — and the next save then wrote that reverted copy to disk.
+  for (const key of BACKEND_OWNED_SETTINGS) {
+    if (saved && key in saved) state.settings[key] = saved[key];
+  }
   applySettingsClasses();
 }
 
@@ -891,7 +900,12 @@ function endPan(displayer) {
 
 function addHistoryItem(item) {
   if (!item?.fingerprint) return;
-  if (state.history[0]?.fingerprint === item.fingerprint) return;
+  // The same content copied again while it is already the newest AND selected changes
+  // nothing. If something else is selected, fall through: a fresh copy has to come back to
+  // the front of the displayers exactly like a new one would. Trade-off: a tool that
+  // re-asserts the same clipboard on its own (remote-desktop clipboard sync) will also pull
+  // the selection back to the top.
+  if (state.history[0]?.fingerprint === item.fingerprint && state.selectedId === state.history[0].id) return;
   state.history = state.history.filter(existing => existing.fingerprint !== item.fingerprint);
   state.history.unshift(item);
   state.history.length = Math.min(state.history.length, state.settings.maxHistory);
@@ -1128,7 +1142,13 @@ function selectItem(item) {
 
 async function copyAndRaise(item) {
   if (!item) return;
-  await window.clipboardAPI.copyItem(item);
+  try {
+    await window.clipboardAPI.copyItem(item);
+  } catch (error) {
+    console.error(error);
+    showToast('Could not copy');
+    return;
+  }
   state.history = state.history.filter(existing => existing.id !== item.id);
   state.history.unshift(item);
   state.history.length = Math.min(state.history.length, state.settings.maxHistory);
@@ -1179,14 +1199,44 @@ function deleteSelected() {
 }
 
 // Empty every displayer that is in "clipboard" mode, leaving default-image and sticky ones be.
-function clearClipboardDisplayers() {
+function clearClipboardDisplayers({ includeStickyHistoryImages = false, keepAnchors = false } = {}) {
   state.displayers.forEach(displayer => {
-    if (state.settings.displayers[displayer.index].mode === 'clipboard') {
+    const mode = state.settings.displayers[displayer.index].mode;
+    const clearClipboardMode = mode === 'clipboard' && !(keepAnchors && isAnchorItem(displayer.item));
+    if (clearClipboardMode || (includeStickyHistoryImages && mode === 'sticky' && isHistoryImage(displayer.item))) {
       displayer.item = null;
       resetTransform(displayer, false);
     }
   });
   renderDisplayers();
+}
+
+// A captured clipboard image, whose file lives in the history cache — as opposed to an anchor
+// or pool image (anchor items carry an `anchor-` fingerprint; default images carry none).
+function isHistoryImage(item) {
+  return item?.kind === 'image' && !!item.fingerprint && !isAnchorItem(item);
+}
+
+function isAnchorItem(item) {
+  return !!item?.fingerprint?.startsWith('anchor-');
+}
+
+// What Ctrl+C means right now. A displayer is the source only when it is actually on screen
+// and has focus; otherwise the selection wins. It used to be "displayer unless the history
+// panel has focus", so after clicking any toolbar button, with the displayers hidden, Ctrl+C
+// copied the hidden default image instead of the selected history item.
+function itemForCopyShortcut() {
+  const focusedDisplayer = state.settings.displayersEnabled
+    ? visibleDisplayers().find(displayer => displayer.root.contains(document.activeElement))
+    : null;
+  if (focusedDisplayer?.item) return focusedDisplayer.item;
+  const selected = selectedItem();
+  if (selected) return selected;
+  const anchor = state.selectedAnchorId
+    ? activeAnchors().find(candidate => candidate.id === state.selectedAnchorId)
+    : null;
+  if (anchor) return anchorDisplayItem(anchor);
+  return state.settings.displayersEnabled ? activeDisplayer().item : null;
 }
 
 // The grid is laid out column-first (see `grid-auto-flow: column` in styles.css), so Up/Down
@@ -1213,8 +1263,14 @@ async function copyDisplayed(displayer = activeDisplayer()) {
     showToast('Bundled default is display-only');
     return;
   }
-  await window.clipboardAPI.copyItem(displayer.item);
-  showToast('Copied displayer');
+  try {
+    await window.clipboardAPI.copyItem(displayer.item);
+  } catch (error) {
+    console.error(error);
+    showToast('Could not copy');
+    return;
+  }
+  showToast('Copied');
 }
 
 function openDisplayerMenu(event, index) {
@@ -2196,10 +2252,19 @@ function bindChrome() {
     await window.clipboardAPI.saveWindowState().catch(() => {});
     window.clipboardAPI.close();
   });
+  els.btnCoverItems.addEventListener('click', event => {
+    event.stopPropagation();
+    toggleItemsCovered();
+  });
   els.btnClear.addEventListener('click', () => {
     state.history = [];
     state.selectedId = null;
     state.selectedItemSnapshot = null;
+    // The cache files are about to be deleted, so a displayer still showing a history image
+    // would turn into a broken tile that cannot be copied. Sticky ones holding a history image
+    // go too; sticky text, anchors and default images stay. A selected anchor is not history,
+    // so it keeps both its highlight and its place in the displayers.
+    clearClipboardDisplayers({ includeStickyHistoryImages: true, keepAnchors: true });
     renderHistory();
     // Also drop any queued items on the backend and purge the cached image files,
     // otherwise drained items repopulate and the cache grows unbounded for the session.
@@ -2267,12 +2332,28 @@ function bindKeyboard() {
       return;
     }
 
-    if (event.ctrlKey && key === 'c') {
+    if (event.shiftKey && key === 'h' && !event.ctrlKey && !event.altKey && !event.metaKey && !isTextInput(event.target)) {
       event.preventDefault();
-      const item = document.activeElement === els.historyPanel ? selectedItem() : activeDisplayer().item || selectedItem();
-      if (item && !item.bundled) await copyAndRaise(item);
+      toggleItemsCovered();
       return;
     }
+
+    if (event.ctrlKey && key === 'c') {
+      event.preventDefault();
+      const item = itemForCopyShortcut();
+      if (!item) return;
+      if (item.bundled) {
+        showToast('Bundled default is display-only');
+        return;
+      }
+      // Raise only real history items; an anchor or a default image is not in the history.
+      if (state.history.some(existing => existing.id === item.id)) await copyAndRaise(item);
+      else await copyDisplayed({ item });
+      return;
+    }
+
+    // Arrow keys belong to a focused slider (Opened image size) or checkbox, not the grid.
+    if (event.key.startsWith('Arrow') && event.target instanceof HTMLInputElement) return;
 
     switch (event.key) {
       case 'ArrowUp':
@@ -2312,6 +2393,15 @@ function bindKeyboard() {
         break;
     }
   });
+}
+
+// Visual-only privacy cover over the history grid and displayers. Session-only on purpose:
+// history itself is not persisted across restarts, so there is nothing to keep hidden.
+function toggleItemsCovered(force) {
+  const covered = typeof force === 'boolean' ? force : !els.body.classList.contains('items-covered');
+  els.body.classList.toggle('items-covered', covered);
+  els.btnCoverItems.setAttribute('aria-pressed', covered ? 'true' : 'false');
+  els.btnCoverItems.title = covered ? 'Show clipboard items (Shift+H)' : 'Hide clipboard items (Shift+H)';
 }
 
 function isTextInput(target) {
