@@ -41,6 +41,11 @@ const PORTRAIT_FACE_SAFE_PAN = 0.78;
 const OPENED_IMAGE_SIZE_DEFAULT = 0;
 const OPENED_IMAGE_SIZE_MIN_PERCENT = 25;
 const OPENED_IMAGE_SIZE_MAX_PERCENT = 100;
+// Cap on how much of the monitor (per dimension) an image window may cover when it OPENS, on top
+// of the size above. 100 = no cap. Mirrors OPENED_IMAGE_SCREEN_CAP_* in lib.rs.
+const OPENED_IMAGE_SCREEN_CAP_MIN = 20;
+const OPENED_IMAGE_SCREEN_CAP_MAX = 100;
+const OPENED_IMAGE_SCREEN_CAP_DEFAULT = 45;
 // A copied text item can be megabytes (a whole file, a build log). The item keeps all of it —
 // copying it back must be lossless — but the DOM only ever needs enough to fill a small grid
 // cell, a tooltip, or a displayer. Handing the full payload to any of those costs layout time
@@ -97,6 +102,8 @@ const els = {
   historyColumnsControl: document.getElementById('history-columns-control'),
   settingOpenedImageSize: document.getElementById('setting-opened-image-size'),
   openedImageSizeValue: document.getElementById('opened-image-size-value'),
+  settingOpenedImageScreenCap: document.getElementById('setting-opened-image-screen-cap'),
+  openedImageScreenCapValue: document.getElementById('opened-image-screen-cap-value'),
   previewBiasControl: document.getElementById('preview-bias-control'),
   previewBiasLetter: document.getElementById('preview-bias-letter'),
   previewBiasValue: document.getElementById('preview-bias-value'),
@@ -193,6 +200,7 @@ function defaultSettings() {
     historyColumns: HISTORY_COLUMNS_DEFAULT,
     displayersEnabled: true,
     openedImageSize: OPENED_IMAGE_SIZE_DEFAULT,
+    openedImageScreenCap: OPENED_IMAGE_SCREEN_CAP_DEFAULT,
     dualDisplayers: false,
     activeDisplayer: 0,
     maxHistory: HISTORY_LIMIT,
@@ -257,6 +265,7 @@ function normalizeSettings(settings) {
   );
   next.displayersEnabled = next.displayersEnabled !== false;
   next.openedImageSize = normalizeOpenedImageSize(next.openedImageSize);
+  next.openedImageScreenCap = normalizeOpenedImageScreenCap(next.openedImageScreenCap);
   return next;
 }
 
@@ -264,6 +273,16 @@ function normalizeOpenedImageSize(value) {
   const n = Math.round(Number(value) || 0);
   if (n <= 0) return OPENED_IMAGE_SIZE_DEFAULT;
   return clamp(n, OPENED_IMAGE_SIZE_MIN_PERCENT, OPENED_IMAGE_SIZE_MAX_PERCENT);
+}
+
+function normalizeOpenedImageScreenCap(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return OPENED_IMAGE_SCREEN_CAP_DEFAULT;
+  return clamp(n, OPENED_IMAGE_SCREEN_CAP_MIN, OPENED_IMAGE_SCREEN_CAP_MAX);
+}
+
+function openedImageScreenCapLabelText(value) {
+  return value >= OPENED_IMAGE_SCREEN_CAP_MAX ? 'No cap' : `${value}%`;
 }
 
 function openedImageSizeLabelText(value) {
@@ -532,6 +551,16 @@ function applyOpenedImageSizeControl() {
   els.settingOpenedImageSize.value = String(value);
   if (els.openedImageSizeValue) {
     els.openedImageSizeValue.textContent = openedImageSizeLabelText(value);
+  }
+  applyOpenedImageScreenCapControl();
+}
+
+function applyOpenedImageScreenCapControl() {
+  if (!els.settingOpenedImageScreenCap) return;
+  const value = normalizeOpenedImageScreenCap(state.settings.openedImageScreenCap);
+  els.settingOpenedImageScreenCap.value = String(value);
+  if (els.openedImageScreenCapValue) {
+    els.openedImageScreenCapValue.textContent = openedImageScreenCapLabelText(value);
   }
 }
 
@@ -2201,6 +2230,24 @@ function bindChrome() {
       showToast(`Images open at ${openedImageSizeLabelText(state.settings.openedImageSize).toLowerCase()}`);
     });
   }
+  if (els.settingOpenedImageScreenCap) {
+    els.settingOpenedImageScreenCap.addEventListener('input', () => {
+      const value = normalizeOpenedImageScreenCap(els.settingOpenedImageScreenCap.value);
+      state.settings.openedImageScreenCap = value;
+      if (els.openedImageScreenCapValue) {
+        els.openedImageScreenCapValue.textContent = openedImageScreenCapLabelText(value);
+      }
+    });
+    els.settingOpenedImageScreenCap.addEventListener('change', async () => {
+      state.settings.openedImageScreenCap = normalizeOpenedImageScreenCap(els.settingOpenedImageScreenCap.value);
+      applyOpenedImageScreenCapControl();
+      await saveSettings();
+      const value = state.settings.openedImageScreenCap;
+      showToast(value >= OPENED_IMAGE_SCREEN_CAP_MAX
+        ? 'Opened images: no screen cap'
+        : `Opened images: at most ${value}% of the screen`);
+    });
+  }
   els.previewBiasControl.addEventListener('pointerdown', event => {
     const button = event.target.closest('[data-bias-direction]');
     if (button && !button.disabled) {
@@ -2332,7 +2379,8 @@ function bindKeyboard() {
       return;
     }
 
-    if (event.shiftKey && key === 'h' && !event.ctrlKey && !event.altKey && !event.metaKey && !isTextInput(event.target)) {
+    // H (Shift+H too) toggles the ◐ cover over the clipboard items.
+    if (key === 'h' && !event.ctrlKey && !event.altKey && !event.metaKey && !isTextInput(event.target)) {
       event.preventDefault();
       toggleItemsCovered();
       return;
@@ -2401,7 +2449,7 @@ function toggleItemsCovered(force) {
   const covered = typeof force === 'boolean' ? force : !els.body.classList.contains('items-covered');
   els.body.classList.toggle('items-covered', covered);
   els.btnCoverItems.setAttribute('aria-pressed', covered ? 'true' : 'false');
-  els.btnCoverItems.title = covered ? 'Show clipboard items (Shift+H)' : 'Hide clipboard items (Shift+H)';
+  els.btnCoverItems.title = covered ? 'Show clipboard items (H)' : 'Hide clipboard items (H)';
 }
 
 function isTextInput(target) {

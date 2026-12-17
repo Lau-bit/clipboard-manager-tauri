@@ -58,6 +58,14 @@
         <span id="opened-image-size-value">Default</span>
       </div>
     </div>
+    <div class="settings-row opened-image-size-row">
+      <span>Opened image max</span>
+      <div class="opened-image-size">
+        <input id="setting-opened-image-screen-cap" type="range" min="20" max="100" step="5"
+               title="Largest share of the screen an image window takes up when it opens (it can be resized freely afterwards)">
+        <span id="opened-image-screen-cap-value">45%</span>
+      </div>
+    </div>
     <div class="settings-row history-columns-row">
       <span>History columns</span>
       <div id="history-columns-control" class="history-columns">
@@ -122,7 +130,7 @@
       </div>
       <div id="history-grid"></div>
       <div id="items-cover" aria-hidden="true"></div>
-      <button id="btn-cover-items" title="Hide clipboard items (Shift+H)" aria-pressed="false">◐</button>
+      <button id="btn-cover-items" title="Hide clipboard items (H)" aria-pressed="false">◐</button>
       <button id="btn-clear" title="Clear clipboard history">↺</button>
       <div id="empty-history">Copy text or images to fill the grid</div>
     </section>

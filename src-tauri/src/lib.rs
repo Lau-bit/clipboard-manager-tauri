@@ -283,6 +283,18 @@ fn default_opened_image_size() -> i32 {
     OPENED_IMAGE_SIZE_DEFAULT
 }
 
+// Upper bound on a floating image window's size AT OPEN, as a percent of the monitor's width
+// and height (each dimension separately). Applies on top of `opened_image_size` in every mode,
+// so a ~1080p image no longer opens filling most of a 1080p monitor and several can be compared
+// side by side. Only the opening size: the window resizes freely afterwards. 100 = no cap.
+const OPENED_IMAGE_SCREEN_CAP_MIN: u32 = 20;
+const OPENED_IMAGE_SCREEN_CAP_MAX: u32 = 100;
+const OPENED_IMAGE_SCREEN_CAP_DEFAULT: u32 = 45;
+
+fn default_opened_image_screen_cap() -> u32 {
+    OPENED_IMAGE_SCREEN_CAP_DEFAULT
+}
+
 fn default_history_columns() -> u32 {
     HISTORY_COLUMNS_DEFAULT
 }
@@ -326,6 +338,10 @@ struct Settings {
     // size, where 100 is "True size" (native pixels). Always clamped to fit the monitor.
     #[serde(default = "default_opened_image_size")]
     opened_image_size: i32,
+    // Percent of the monitor an image window may take up when it opens (see
+    // `OPENED_IMAGE_SCREEN_CAP_*`).
+    #[serde(default = "default_opened_image_screen_cap")]
+    opened_image_screen_cap: u32,
     // Whether floating image windows stay above other windows. One app-wide choice: toggling it
     // from any image window's menu applies to every open image window and to each new one, and
     // it survives restarts. Backend-owned (see `save_settings`).
@@ -373,6 +389,7 @@ impl Default for Settings {
             history_columns: HISTORY_COLUMNS_DEFAULT,
             displayers_enabled: true,
             opened_image_size: OPENED_IMAGE_SIZE_DEFAULT,
+            opened_image_screen_cap: OPENED_IMAGE_SCREEN_CAP_DEFAULT,
             image_windows_always_on_top: true,
             dual_displayers: false,
             active_displayer: 0,
@@ -471,6 +488,9 @@ fn normalize_settings(mut settings: Settings) -> Settings {
             .push(defaults.displayers[settings.displayers.len()].clone());
     }
     settings.displayers.truncate(2);
+    settings.opened_image_screen_cap = settings
+        .opened_image_screen_cap
+        .clamp(OPENED_IMAGE_SCREEN_CAP_MIN, OPENED_IMAGE_SCREEN_CAP_MAX);
     // Anchors are unlimited; only seed the default set when none exist. Never truncate —
     // the UI allows creating arbitrarily many anchors.
     if settings.attention_anchors.is_empty() {
@@ -2611,6 +2631,30 @@ fn place_outside_owner(
     best.map(|(fit, _, rect)| (fit, rect))
 }
 
+/// The factor a floating image window opens at, relative to the image's natural size.
+/// `mode` is `opened_image_size` (0 = fit `default_fit`, never upscaled; else percent of true
+/// size, shrunk to fit `avail`). `screen_cap` then bounds each dimension to that percent of the
+/// monitor, whatever the mode. All sizes are logical pixels, given as (width, height).
+fn opened_image_scale(
+    mode: i32,
+    screen_cap: u32,
+    monitor: (f64, f64),
+    default_fit: (f64, f64),
+    avail: (f64, f64),
+    natural: (f64, f64),
+) -> f64 {
+    let (nat_w, nat_h) = (natural.0.max(1.0), natural.1.max(1.0));
+    let base = if mode == OPENED_IMAGE_SIZE_DEFAULT {
+        (default_fit.0 / nat_w).min(default_fit.1 / nat_h).min(1.0)
+    } else {
+        let desired = f64::from(mode) / 100.0;
+        desired.min(avail.0 / nat_w).min(avail.1 / nat_h)
+    };
+    let cap = f64::from(screen_cap.clamp(OPENED_IMAGE_SCREEN_CAP_MIN, OPENED_IMAGE_SCREEN_CAP_MAX))
+        / 100.0;
+    base.min(monitor.0 * cap / nat_w).min(monitor.1 * cap / nat_h)
+}
+
 /// Open a clipboard image in its own borderless floating window, sized to fit the image
 /// within the monitor and placed beside (not on top of) the window it was opened from.
 #[tauri::command]
@@ -2662,22 +2706,20 @@ async fn open_image_window(
     // edges, even at "True size".
     const SCREEN_MARGIN: f64 = 96.0;
 
-    let opened_image_size = load_settings_inner(&app).opened_image_size;
+    let settings = load_settings_inner(&app);
     let avail_w = (monitor_w - SCREEN_MARGIN).max(MIN_WIDTH);
     let avail_h = (monitor_h - SCREEN_MARGIN).max(MIN_HEIGHT);
     let nat_w = natural_w.max(1.0);
     let nat_h = natural_h.max(1.0);
 
-    let size_scale = if opened_image_size == OPENED_IMAGE_SIZE_DEFAULT {
-        // Fit within a large share of the monitor; never upscale past the image's true size.
-        (avail_w * DEFAULT_MONITOR_FRACTION / nat_w)
-            .min(avail_h * DEFAULT_MONITOR_FRACTION / nat_h)
-            .min(1.0)
-    } else {
-        // Open at the chosen percent of true size, shrunk only as far as needed to fit the monitor.
-        let desired = f64::from(opened_image_size) / 100.0;
-        desired.min(avail_w / nat_w).min(avail_h / nat_h)
-    };
+    let size_scale = opened_image_scale(
+        settings.opened_image_size,
+        settings.opened_image_screen_cap,
+        (monitor_w, monitor_h),
+        (avail_w * DEFAULT_MONITOR_FRACTION, avail_h * DEFAULT_MONITOR_FRACTION),
+        (avail_w, avail_h),
+        (nat_w, nat_h),
+    );
 
     let mut width = (nat_w * size_scale).max(MIN_WIDTH.min(avail_w));
     let mut height = (nat_h * size_scale).max(MIN_HEIGHT.min(avail_h));
@@ -2766,7 +2808,7 @@ async fn open_image_window(
     .decorations(false)
     .resizable(true)
     .shadow(true)
-    .always_on_top(load_settings_inner(&app).image_windows_always_on_top)
+    .always_on_top(settings.image_windows_always_on_top)
     .background_color(Color(11, 11, 11, 255))
     // Must match the main window's `additionalBrowserArgs` (see tauri.conf.json):
     // WebView2 shares one environment per unique arg set across the whole process, so
@@ -3094,5 +3136,52 @@ mod placement_tests {
         let (fit, placed) = place_outside_owner(&owner, &other, 500.0, 500.0, 800.0, 600.0).unwrap();
         assert_eq!(fit, 1.0);
         assert!(inside(&other, &placed));
+    }
+}
+
+#[cfg(test)]
+mod opened_size_tests {
+    use super::{opened_image_scale, OPENED_IMAGE_SIZE_DEFAULT};
+
+    // A 1080p monitor at 125%: 1536x864 logical; 96 px margin; 72% default fit.
+    const MONITOR: (f64, f64) = (1536.0, 864.0);
+    const AVAIL: (f64, f64) = (1440.0, 768.0);
+    const FIT: (f64, f64) = (1440.0 * 0.72, 768.0 * 0.72);
+    const FULL_HD: (f64, f64) = (1920.0, 1080.0);
+
+    #[test]
+    fn cap_bounds_a_full_hd_image_to_the_screen_share() {
+        let scale = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 45, MONITOR, FIT, AVAIL, FULL_HD);
+        assert!(FULL_HD.0 * scale <= MONITOR.0 * 0.45 + 1e-6);
+        assert!(FULL_HD.1 * scale <= MONITOR.1 * 0.45 + 1e-6);
+        // Height is the binding side for 16:9 on 16:9: exactly 45% of the monitor height.
+        assert!((FULL_HD.1 * scale - MONITOR.1 * 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cap_of_100_leaves_the_old_sizing_alone() {
+        let capped = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 100, MONITOR, FIT, AVAIL, FULL_HD);
+        let old = (FIT.0 / FULL_HD.0).min(FIT.1 / FULL_HD.1).min(1.0);
+        assert!((capped - old).abs() < 1e-9);
+    }
+
+    #[test]
+    fn small_images_are_not_upscaled_by_the_cap() {
+        let scale = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 45, MONITOR, FIT, AVAIL, (300.0, 200.0));
+        assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn cap_also_applies_to_true_size_mode() {
+        let scale = opened_image_scale(100, 30, MONITOR, FIT, AVAIL, FULL_HD);
+        assert!(FULL_HD.0 * scale <= MONITOR.0 * 0.30 + 1e-6);
+        assert!(FULL_HD.1 * scale <= MONITOR.1 * 0.30 + 1e-6);
+    }
+
+    #[test]
+    fn out_of_range_cap_is_clamped() {
+        let low = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 0, MONITOR, FIT, AVAIL, FULL_HD);
+        let min = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 20, MONITOR, FIT, AVAIL, FULL_HD);
+        assert_eq!(low, min);
     }
 }
