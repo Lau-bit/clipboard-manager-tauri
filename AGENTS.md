@@ -17,6 +17,8 @@ npm run build
 - `src/styles.css` owns all visual layout, including mirrored mode and anchor/history column placement.
 - `src/api.js` is the frontend command bridge to Tauri.
 - `src-tauri/src/lib.rs` owns clipboard polling, image cache/default-image persistence, settings serialization, window state, and image viewer windows.
+- `src-tauri/src/view_log.rs` records how long an enlarged image is visible (`%USERPROFILE%\media-views`). Copied unchanged from `image-viewer-tauri`; set `MEDIA_VIEW_LOG_DIR` in tests.
+- `src-tauri/src/originals.rs` finds the saved screenshot a clipboard image is a copy of.
 
 ## Hygiene
 

@@ -14,6 +14,7 @@ const menuMinimizeAll = document.getElementById('menu-minimize-all');
 
 let currentPath = null;
 let keepVisiblePinned = false;
+let zoomLogged = false;
 
 // --- Zoom & pan state ---------------------------------------------------
 // The <img> fills the window; we transform it (origin 0,0) to zoom/pan.
@@ -72,6 +73,7 @@ async function init() {
       showError('Image path was not assigned.');
       return;
     }
+    img.addEventListener('load', () => window.clipboardAPI.viewLogShow(), { once: true });
     img.src = window.clipboardAPI.assetUrl(currentPath);
     refreshAlwaysOnTop();
   } catch (error) {
@@ -229,6 +231,10 @@ img.addEventListener('pointercancel', endPan);
 img.addEventListener('wheel', (e) => {
   e.preventDefault();
   zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.1 : 1 / 1.1);
+  if (e.deltaY < 0 && !zoomLogged) {
+    zoomLogged = true;
+    window.clipboardAPI.viewLogZoomed();
+  }
 }, { passive: false });
 
 btnClose.addEventListener('click', closeWindow);

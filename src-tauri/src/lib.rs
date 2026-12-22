@@ -1,3 +1,6 @@
+mod originals;
+mod view_log;
+
 use arboard::{Clipboard, ImageData};
 use image::{
     codecs::png::{CompressionType, FilterType, PngEncoder},
@@ -18,7 +21,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
     utils::config::Color, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size,
@@ -451,6 +454,9 @@ struct AppState {
     image_paths: Mutex<HashMap<String, String>>,
     /// Floating image window label -> the app window that opened it.
     image_owners: Mutex<HashMap<String, String>>,
+    /// Cached copy -> the file it was copied from in Explorer. Backend only: the renderer is
+    /// never told, so it still cannot name anything outside the app's own directories.
+    image_sources: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 impl Default for AppState {
@@ -463,6 +469,7 @@ impl Default for AppState {
             image_window_counter: AtomicUsize::new(0),
             image_paths: Mutex::new(HashMap::new()),
             image_owners: Mutex::new(HashMap::new()),
+            image_sources: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -735,6 +742,9 @@ fn trim_history_cache(app: &AppHandle) {
     for (_, path) in files.into_iter().skip(HISTORY_CACHE_FILE_LIMIT) {
         let _ = fs::remove_file(path);
     }
+    if let Ok(mut sources) = app.state::<AppState>().image_sources.lock() {
+        sources.retain(|copy, _| copy.is_file());
+    };
 }
 
 /// Open an image that came from outside the app, with hard ceilings on what its header may
@@ -897,6 +907,9 @@ fn image_item_from_file(
     let cached_path = dir.join(format!("clip-file-{sequence}-{created_at}.{extension}"));
     fs::copy(&file_path, &cached_path)
         .map_err(|error| format!("Failed to cache clipboard image file: {error}"))?;
+    if let Ok(mut sources) = app.state::<AppState>().image_sources.lock() {
+        sources.insert(cached_path.clone(), file_path.clone());
+    }
 
     let thumbnail_path = save_thumbnail_from_file(app, &cached_path, sequence, created_at)
         .ok()
@@ -2861,6 +2874,58 @@ fn get_assigned_image_path(window: WebviewWindow, state: tauri::State<AppState>)
     state.image_paths.lock().ok()?.get(window.label()).cloned()
 }
 
+/// The saved file an enlarged image stands for, or `None` when nothing on disk outlives the
+/// clipboard cache. Reads and decodes files, so never on the main thread.
+fn saved_original(copy: &Path, source: Option<PathBuf>, pool: Option<PathBuf>) -> Option<PathBuf> {
+    if source.is_some() {
+        return source;
+    }
+    // Pool images are the user's own saved files already.
+    if pool.is_some_and(|pool| path_is_within(&pool, copy)) {
+        return Some(copy.to_path_buf());
+    }
+    originals::find_screenshot(copy, &originals::screenshot_root()?)
+}
+
+/// Called by a floating image window once its picture has loaded: start timing how long it is
+/// visible (view_log.rs). Only plain values go to the worker thread, never a Tauri handle.
+#[tauri::command]
+fn view_log_show(app: AppHandle, window: WebviewWindow, state: tauri::State<AppState>) {
+    #[cfg(windows)]
+    {
+        let at = Instant::now();
+        let label = window.label().to_string();
+        let Ok(hwnd) = window.hwnd() else { return };
+        let hwnd = hwnd.0 as isize;
+        let Some(copy) = state
+            .image_paths
+            .lock()
+            .ok()
+            .and_then(|paths| paths.get(&label).map(PathBuf::from))
+        else {
+            return;
+        };
+        let source = state
+            .image_sources
+            .lock()
+            .ok()
+            .and_then(|sources| sources.get(&copy).cloned());
+        let pool = default_images_dir(&app).ok();
+        thread::spawn(move || {
+            if let Some(original) = saved_original(&copy, source, pool) {
+                view_log::show_since(&label, hwnd, Some(original), "open", at);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (app, window, state);
+}
+
+#[tauri::command]
+fn view_log_zoomed(window: WebviewWindow) {
+    view_log::zoomed(window.label());
+}
+
 /// Write a text clipboard item out to a temp `.txt` file and open it in the system's
 /// default text editor (the default handler for `.txt`) in its own new window.
 #[tauri::command]
@@ -2941,6 +3006,9 @@ fn allow_asset_directories(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before the builder: a page can call in while windows are still being created.
+    view_log::start("clipboard-manager");
+
     tauri::Builder::default()
         .manage(AppState::default())
         // Must be registered first. Without it a second launch (a re-clicked shortcut, a
@@ -3049,6 +3117,8 @@ pub fn run() {
             get_image_windows_always_on_top,
             minimize_all_image_windows,
             open_image_window,
+            view_log_show,
+            view_log_zoomed,
             open_text_in_editor,
             paste_default_image,
             remove_default_image,
@@ -3073,6 +3143,7 @@ pub fn run() {
             // windowless process pinning its own exe — and the next `tauri build` failing
             // with "os error 5".
             if let tauri::RunEvent::Exit = event {
+                view_log::finish();
                 std::process::exit(0);
             }
         });

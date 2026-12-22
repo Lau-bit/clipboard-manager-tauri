@@ -63,6 +63,9 @@ window.clipboardAPI = {
     naturalH: naturalHeight,
   }),
   getAssignedImagePath: () => invoke('get_assigned_image_path'),
+  // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
+  viewLogShow: () => invoke('view_log_show').catch(() => {}),
+  viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
   openTextInEditor: text => invoke('open_text_in_editor', { text }),
   pickImage: async () => {
     const dialog = bridge()?.dialog;

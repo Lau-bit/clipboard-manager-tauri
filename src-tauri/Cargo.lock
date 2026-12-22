@@ -612,6 +612,7 @@ name = "clipboard-manager-tauri"
 version = "1.0.0"
 dependencies = [
  "arboard",
+ "chrono",
  "image",
  "serde",
  "serde_json",
