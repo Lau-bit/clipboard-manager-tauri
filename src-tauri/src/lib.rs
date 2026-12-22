@@ -18,7 +18,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{self, Receiver},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -444,6 +444,22 @@ struct WindowBounds {
     height: u32,
 }
 
+/// The app handle for background threads: set once in `setup`, never dropped, only borrowed to
+/// post work to the main thread. Cloning or dropping one off the main thread, which `emit` and
+/// `get_webview_window` do inside, races a non-atomic Rc in tao and can kill the app without a
+/// message (measured in video-player-tauri, 2026-12-08). Every copied item used to do that.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+fn on_main_thread(f: impl FnOnce(&AppHandle) + Send + 'static) {
+    if let Some(app) = APP.get() {
+        let _ = app.run_on_main_thread(move || {
+            if let Some(app) = APP.get() {
+                f(app);
+            }
+        });
+    }
+}
+
 struct AppState {
     pending_items: Mutex<VecDeque<ClipboardItem>>,
     ignored_sequences: Mutex<VecDeque<u32>>,
@@ -454,9 +470,16 @@ struct AppState {
     image_paths: Mutex<HashMap<String, String>>,
     /// Floating image window label -> the app window that opened it.
     image_owners: Mutex<HashMap<String, String>>,
-    /// Cached copy -> the file it was copied from in Explorer. Backend only: the renderer is
+    /// Cached copy -> the saved file it stands for: copied from it in Explorer, or a screenshot
+    /// found by its pixels. Backend only: the renderer is
     /// never told, so it still cannot name anything outside the app's own directories.
     image_sources: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Image fingerprint -> when it was first copied. The same picture is often announced again
+    /// (another program touching the clipboard is enough) and gets a new cached copy, but its
+    /// screenshot was saved around the first time.
+    first_copied: Mutex<HashMap<String, SystemTime>>,
+    /// Cached copy -> that first time, for the copies that are repeats.
+    repeat_copies: Mutex<HashMap<PathBuf, SystemTime>>,
 }
 
 impl Default for AppState {
@@ -470,6 +493,8 @@ impl Default for AppState {
             image_paths: Mutex::new(HashMap::new()),
             image_owners: Mutex::new(HashMap::new()),
             image_sources: Mutex::new(HashMap::new()),
+            first_copied: Mutex::new(HashMap::new()),
+            repeat_copies: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -745,6 +770,9 @@ fn trim_history_cache(app: &AppHandle) {
     if let Ok(mut sources) = app.state::<AppState>().image_sources.lock() {
         sources.retain(|copy, _| copy.is_file());
     };
+    if let Ok(mut repeats) = app.state::<AppState>().repeat_copies.lock() {
+        repeats.retain(|copy, _| copy.is_file());
+    };
 }
 
 /// Open an image that came from outside the app, with hard ceilings on what its header may
@@ -802,6 +830,23 @@ fn clipboard_sequence() -> u32 {
     0
 }
 
+fn remember_first_copy(state: &AppState, fingerprint: &str, copy: &Path) {
+    let Ok(mut first) = state.first_copied.lock() else {
+        return;
+    };
+    if let Some(time) = first.get(fingerprint) {
+        if let Ok(mut repeats) = state.repeat_copies.lock() {
+            repeats.insert(copy.to_path_buf(), *time);
+        }
+        return;
+    }
+    // Far more than the history ever shows; forgetting only costs a match.
+    if first.len() >= 1000 {
+        first.clear();
+    }
+    first.insert(fingerprint.to_string(), SystemTime::now());
+}
+
 fn image_item_from_rgba_with_timestamp(
     app: &AppHandle,
     sequence: u32,
@@ -828,6 +873,7 @@ fn image_item_from_rgba_with_timestamp(
         .flatten();
 
     let fingerprint = format!("image:{width}x{height}:{}", hash_value(&bytes));
+    remember_first_copy(&app.state::<AppState>(), &fingerprint, &path);
     Ok(ClipboardItem {
         id: format!("{sequence}-{created_at}"),
         kind: "image".to_string(),
@@ -1363,7 +1409,9 @@ fn push_pending_item(app: &AppHandle, item: ClipboardItem) {
         }
     };
     trim_history_cache(app);
-    let _ = app.emit("clipboard-items-ready", ());
+    on_main_thread(|app| {
+        let _ = app.emit("clipboard-items-ready", ());
+    });
 }
 
 fn remember_own_clipboard_sequence(app: &AppHandle) {
@@ -2042,13 +2090,9 @@ fn schedule_shape_save() {
     thread::spawn(|| {
         thread::sleep(Duration::from_millis(250));
         SHAPE_SAVE_WAITING.store(false, Ordering::SeqCst);
-        let Some(app) = SHAPE_APP.get() else {
-            return;
-        };
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(w) = handle.get_webview_window("main") {
-                let _ = persist_window_state(&handle, &w);
+        on_main_thread(|app| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = persist_window_state(app, &w);
             }
         });
     });
@@ -2876,7 +2920,12 @@ fn get_assigned_image_path(window: WebviewWindow, state: tauri::State<AppState>)
 
 /// The saved file an enlarged image stands for, or `None` when nothing on disk outlives the
 /// clipboard cache. Reads and decodes files, so never on the main thread.
-fn saved_original(copy: &Path, source: Option<PathBuf>, pool: Option<PathBuf>) -> Option<PathBuf> {
+fn saved_original(
+    copy: &Path,
+    copied: Option<SystemTime>,
+    source: Option<PathBuf>,
+    pool: Option<PathBuf>,
+) -> Option<PathBuf> {
     if source.is_some() {
         return source;
     }
@@ -2884,7 +2933,7 @@ fn saved_original(copy: &Path, source: Option<PathBuf>, pool: Option<PathBuf>) -
     if pool.is_some_and(|pool| path_is_within(&pool, copy)) {
         return Some(copy.to_path_buf());
     }
-    originals::find_screenshot(copy, &originals::screenshot_root()?)
+    originals::find_screenshot(copy, copied, &originals::screenshot_root()?)
 }
 
 /// Called by a floating image window once its picture has loaded: start timing how long it is
@@ -2910,9 +2959,21 @@ fn view_log_show(app: AppHandle, window: WebviewWindow, state: tauri::State<AppS
             .lock()
             .ok()
             .and_then(|sources| sources.get(&copy).cloned());
+        let copied = state
+            .repeat_copies
+            .lock()
+            .ok()
+            .and_then(|repeats| repeats.get(&copy).copied());
         let pool = default_images_dir(&app).ok();
         thread::spawn(move || {
-            if let Some(original) = saved_original(&copy, source, pool) {
+            let known = source.is_some();
+            if let Some(original) = saved_original(&copy, copied, source, pool) {
+                // Enlarging the same image again need not compare pixels again.
+                if let Some(app) = APP.get().filter(|_| !known) {
+                    if let Ok(mut sources) = app.state::<AppState>().image_sources.lock() {
+                        sources.insert(copy, original.clone());
+                    }
+                }
                 view_log::show_since(&label, hwnd, Some(original), "open", at);
             }
         });
@@ -3025,17 +3086,21 @@ pub fn run() {
             // that deadlocks both processes. Surfacing the window that already exists is
             // all that is wanted, and it is moved off this thread so the launcher is
             // released immediately.
-            let app = app.clone();
-            thread::spawn(move || {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+            let _ = app;
+            thread::spawn(|| {
+                on_main_thread(|app| {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                })
             });
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // Cloned here, on the main thread, and never dropped.
+            let _ = APP.set(app.handle().clone());
             clean_history_cache(app.handle());
             allow_asset_directories(app.handle());
             prune_hidden_history(app.handle());
@@ -3078,15 +3143,15 @@ pub fn run() {
             // has rendered. If the frontend never gets that far (e.g. a webview that failed to
             // come up at early boot), show it anyway after a short delay so the user is never
             // left staring at a black frame.
-            let handle = app.handle().clone();
-            thread::spawn(move || {
+            thread::spawn(|| {
                 thread::sleep(Duration::from_secs(5));
-                let state = handle.state::<AppState>();
-                if !state.window_shown.load(Ordering::SeqCst) {
-                    if let Some(window) = handle.get_webview_window("main") {
-                        let _ = window.show();
+                on_main_thread(|app| {
+                    if !app.state::<AppState>().window_shown.load(Ordering::SeqCst) {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                        }
                     }
-                }
+                });
             });
             Ok(())
         })
@@ -3147,6 +3212,25 @@ pub fn run() {
                 std::process::exit(0);
             }
         });
+}
+
+#[cfg(test)]
+mod repeat_copy_tests {
+    use super::{remember_first_copy, AppState};
+    use std::path::Path;
+
+    #[test]
+    fn a_repeated_picture_keeps_the_time_of_its_first_copy() {
+        let state = AppState::default();
+        let (first, second) = (Path::new("a.png"), Path::new("b.png"));
+        remember_first_copy(&state, "image:1x1:7", first);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        remember_first_copy(&state, "image:1x1:7", second);
+        remember_first_copy(&state, "image:1x1:8", Path::new("c.png"));
+        let repeats = state.repeat_copies.lock().unwrap();
+        assert_eq!(repeats.len(), 1);
+        assert_eq!(repeats[second], state.first_copied.lock().unwrap()["image:1x1:7"]);
+    }
 }
 
 #[cfg(test)]

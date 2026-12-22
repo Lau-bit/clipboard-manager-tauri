@@ -28,8 +28,12 @@ pub fn screenshot_root() -> Option<PathBuf> {
 }
 
 /// The screenshot under `root` (or one folder down, one per month) that `clip` is a copy of.
-pub fn find_screenshot(clip: &Path, root: &Path) -> Option<PathBuf> {
-    let copied = fs::metadata(clip).ok()?.modified().ok()?;
+/// `copied` is when the picture was first copied, if that was before `clip` was written.
+pub fn find_screenshot(clip: &Path, copied: Option<SystemTime>, root: &Path) -> Option<PathBuf> {
+    let copied = match copied {
+        Some(time) => time,
+        None => fs::metadata(clip).ok()?.modified().ok()?,
+    };
     let mut candidates = nearby(root, copied);
     if candidates.is_empty() {
         return None;
@@ -115,9 +119,9 @@ mod tests {
         shot(&month.join("a.png"), 10);
         shot(&month.join("b.png"), 11);
         shot(&root.join("c.png"), 12);
-        assert_eq!(find_screenshot(&clip(&cache, 11), &root), Some(month.join("b.png")));
-        assert_eq!(find_screenshot(&clip(&cache, 12), &root), Some(root.join("c.png")));
-        assert_eq!(find_screenshot(&clip(&cache, 13), &root), None, "never saved");
+        assert_eq!(find_screenshot(&clip(&cache, 11), None, &root), Some(month.join("b.png")));
+        assert_eq!(find_screenshot(&clip(&cache, 12), None, &root), Some(root.join("c.png")));
+        assert_eq!(find_screenshot(&clip(&cache, 13), None, &root), None, "never saved");
     }
 
     #[test]
@@ -128,7 +132,10 @@ mod tests {
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
         drop(file);
-        assert_eq!(find_screenshot(&clip(&cache, 10), &root), None);
+        assert_eq!(find_screenshot(&clip(&cache, 10), None, &root), None);
+        // Unless this copy is a repeat of one made back then.
+        let first = SystemTime::now() - Duration::from_secs(601);
+        assert_eq!(find_screenshot(&clip(&cache, 10), Some(first), &root), Some(path));
     }
 
     /// `cargo test --release live_cache -- --ignored --nocapture`: against the real cache.
@@ -146,7 +153,7 @@ mod tests {
             }
             let started = std::time::Instant::now();
             total += 1;
-            matched += usize::from(find_screenshot(&entry.path(), &root).is_some());
+            matched += usize::from(find_screenshot(&entry.path(), None, &root).is_some());
             slowest = slowest.max(started.elapsed());
         }
         println!("{matched} of {total} matched, slowest {slowest:?}");
