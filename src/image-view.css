@@ -8,8 +8,8 @@ html, body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #0b0b0b;
-  color: #ddd;
+  background: var(--s-bg, #0b0b0b);
+  color: var(--s-soft, #ddd);
   font: 13px/1.4 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   user-select: none;
   -webkit-user-select: none;
@@ -67,8 +67,8 @@ body.load-error #image {
   height: 26px;
   border: 1px solid rgba(255, 255, 255, 0.25);
   border-radius: 4px;
-  background: rgba(20, 20, 20, 0.85);
-  color: #eee;
+  background: color-mix(in srgb, var(--s-bg, rgb(20, 20, 20)) 85%, transparent);
+  color: var(--s-text, #eee);
   font-size: 13px;
   cursor: pointer;
 }
@@ -76,13 +76,13 @@ body.load-error #image {
 #close-zone button:hover {
   background: #c42b1c;
   border-color: #c42b1c;
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #close-zone .btn-minimize:hover {
-  background: rgba(60, 60, 60, 0.95);
+  background: color-mix(in srgb, var(--s-thumb, rgb(60, 60, 60)) 95%, transparent);
   border-color: rgba(255, 255, 255, 0.45);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #btn-drag {
@@ -92,9 +92,9 @@ body.load-error #image {
 }
 
 #btn-drag:hover {
-  background: rgba(40, 40, 40, 0.95);
+  background: color-mix(in srgb, var(--s-raised, rgb(40, 40, 40)) 95%, transparent);
   border-color: rgba(255, 255, 255, 0.45);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #context-menu {
@@ -102,8 +102,8 @@ body.load-error #image {
   display: none;
   flex-direction: column;
   min-width: 170px;
-  background: #1a1a1a;
-  border: 1px solid #2a2a2a;
+  background: var(--s-panel, #1a1a1a);
+  border: 1px solid var(--s-line-soft, #2a2a2a);
   border-radius: 6px;
   padding: 4px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
@@ -124,8 +124,8 @@ body.load-error #image {
   transform: translateX(-50%);
   padding: 5px 11px;
   border-radius: 5px;
-  background: rgba(26, 26, 26, 0.92);
-  color: #eee;
+  background: color-mix(in srgb, var(--s-panel, rgb(26, 26, 26)) 92%, transparent);
+  color: var(--s-text, #eee);
   font: 12px system-ui, sans-serif;
   opacity: 0;
   pointer-events: none;
@@ -140,7 +140,7 @@ body.load-error #image {
   appearance: none;
   border: none;
   background: transparent;
-  color: #ccc;
+  color: var(--s-soft, #ccc);
   text-align: left;
   font-size: 12px;
   padding: 7px 10px;
@@ -157,10 +157,10 @@ body.load-error #image {
   content: "\2713";
   position: absolute;
   left: 8px;
-  color: #eee;
+  color: var(--s-text, #eee);
 }
 
 #context-menu button:hover {
-  background: #272727;
-  color: #fff;
+  background: var(--s-raised, #272727);
+  color: var(--s-text, #fff);
 }

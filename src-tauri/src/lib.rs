@@ -1,3 +1,4 @@
+mod shared_style;
 mod originals;
 mod view_log;
 
@@ -3169,7 +3170,9 @@ pub fn run() {
                 }
             }
         })
+        .plugin(shared_style::init())
         .invoke_handler(tauri::generate_handler![
+            shared_style::shared_style_pick,
             add_default_image,
             adjust_window_borderless_edges,
             clear_history,

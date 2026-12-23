@@ -1,14 +1,14 @@
 :root {
-  --bg: #0b0b0b;
-  --panel: #111;
-  --panel-2: #171717;
-  --panel-3: #1f1f1f;
-  --line: rgba(255, 255, 255, 0.08);
-  --line-strong: rgba(255, 255, 255, 0.18);
-  --text: #ececec;
-  --muted: #8b8b8b;
-  --accent: #2ed7d2;
-  --accent-soft: rgba(46, 215, 210, 0.14);
+  --bg: var(--s-bg, #0b0b0b);
+  --panel: var(--s-panel, #111);
+  --panel-2: var(--s-panel2, #171717);
+  --panel-3: var(--s-raised, #1f1f1f);
+  --line: var(--s-line-soft, rgba(255, 255, 255, 0.08));
+  --line-strong: var(--s-line-hover, rgba(255, 255, 255, 0.18));
+  --text: var(--s-text, #ececec);
+  --muted: var(--s-dim, #8b8b8b);
+  --accent: var(--accent-cyan, #2ed7d2);
+  --accent-soft: var(--accent-cyan-soft, color-mix(in srgb, var(--accent) 14%, transparent));
   --danger: #c42b1c;
   --titlebar-h: 24px;
   --radius: 6px;
@@ -43,7 +43,7 @@ button {
   height: var(--titlebar-h);
   display: flex;
   align-items: center;
-  background: #090909;
+  background: var(--s-sunken, #090909);
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   -webkit-app-region: drag;
 }
@@ -96,13 +96,13 @@ button {
 
 #btn-dual.active,
 #btn-mirror.active {
-  color: #071312;
+  color: var(--lens-ink, #071312);
   background: var(--accent);
 }
 
 #btn-close:hover {
   background: var(--danger);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #settings-panel {
@@ -117,7 +117,7 @@ button {
   padding: 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
-  background: rgba(18, 18, 18, 0.98);
+  background: color-mix(in srgb, var(--s-bg, rgb(18, 18, 18)) 98%, transparent);
   box-shadow: 0 16px 42px rgba(0, 0, 0, 0.42);
   -webkit-app-region: no-drag;
 }
@@ -163,7 +163,7 @@ button {
   gap: 8px;
   padding: 4px 6px;
   border-radius: 4px;
-  color: #d7d7d7;
+  color: var(--s-soft, #d7d7d7);
 }
 
 .settings-row:hover {
@@ -187,7 +187,7 @@ button {
   border: 1px solid rgba(255, 255, 255, 0.11);
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.045);
-  color: #dddddd;
+  color: var(--s-soft, #dddddd);
   text-align: left;
   padding: 0 8px;
   cursor: pointer;
@@ -195,7 +195,7 @@ button {
 
 .settings-action:hover {
   background: rgba(255, 255, 255, 0.085);
-  color: #ffffff;
+  color: var(--s-text, #ffffff);
 }
 
 .settings-note {
@@ -234,7 +234,7 @@ button {
   min-width: 58px;
   text-align: right;
   font-size: 11px;
-  color: #bcbcbc;
+  color: var(--s-log, #bcbcbc);
   font-variant-numeric: tabular-nums;
 }
 
@@ -253,7 +253,7 @@ button {
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.045);
-  color: #d7d7d7;
+  color: var(--s-soft, #d7d7d7);
   font-size: 11px;
   line-height: 1;
   cursor: pointer;
@@ -261,13 +261,13 @@ button {
 
 .history-columns button:hover {
   background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
+  color: var(--s-text, #ffffff);
 }
 
 .history-columns button.active {
-  border-color: rgba(46, 215, 210, 0.72);
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
   color: var(--accent);
-  background: rgba(46, 215, 210, 0.12);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .preview-bias-row {
@@ -297,7 +297,7 @@ button {
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.045);
-  color: #d7d7d7;
+  color: var(--s-soft, #d7d7d7);
   font-size: 11px;
   line-height: 1;
   cursor: pointer;
@@ -305,11 +305,11 @@ button {
 
 .preview-bias button:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
+  color: var(--s-text, #ffffff);
 }
 
 .preview-bias button.active {
-  border-color: rgba(46, 215, 210, 0.72);
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
   color: var(--accent);
 }
 
@@ -321,7 +321,7 @@ button {
   min-width: 26px;
   text-align: center;
   font-size: 11px;
-  color: #bcbcbc;
+  color: var(--s-log, #bcbcbc);
   cursor: pointer;
   user-select: none;
 }
@@ -382,7 +382,7 @@ body.displayers-hidden #displayers {
   grid-auto-flow: row;
   gap: 0;
   padding: 0;
-  background: #121212;
+  background: var(--s-bg, #121212);
   border-right: 1px solid var(--line);
   min-height: 0;
 }
@@ -404,7 +404,7 @@ body.mirrored #displayers {
   overflow: hidden;
   border: 0;
   border-radius: 0;
-  background: #181818;
+  background: var(--s-panel, #181818);
   outline: 0;
 }
 
@@ -413,19 +413,19 @@ body.mirrored #displayers {
 }
 
 .displayer.checker {
-  background-color: #171717;
+  background-color: var(--s-panel, #171717);
   background-image:
-    linear-gradient(45deg, #202020 25%, transparent 25%),
-    linear-gradient(-45deg, #202020 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #202020 75%),
-    linear-gradient(-45deg, transparent 75%, #202020 75%);
+    linear-gradient(45deg, var(--s-panel2, #202020) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--s-panel2, #202020) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--s-panel2, #202020) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--s-panel2, #202020) 75%);
   background-size: 18px 18px;
   background-position: 0 0, 0 9px, 9px -9px, -9px 0;
 }
 
 .displayer.active {
-  border-color: rgba(46, 215, 210, 0.72);
-  box-shadow: inset 0 0 0 1px rgba(46, 215, 210, 0.16);
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
 .displayer-content {
@@ -460,7 +460,7 @@ body.mirrored #displayers {
   left: 12px;
   top: 12px;
   right: 12px;
-  color: #eeeeee;
+  color: var(--s-text, #eeeeee);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.38;
@@ -470,7 +470,7 @@ body.mirrored #displayers {
 }
 
 .empty-displayer {
-  color: #3c3c3c;
+  color: var(--s-line-hover, #3c3c3c);
   font-size: 18px;
 }
 
@@ -496,14 +496,14 @@ body.mirrored #displayers {
   border: 0;
   border-radius: 4px;
   background: rgba(0, 0, 0, 0.55);
-  color: #b8b8b8;
+  color: var(--s-log, #b8b8b8);
   cursor: pointer;
 }
 
 .tool-button:hover,
 .tool-button.active {
   background: var(--accent);
-  color: #071312;
+  color: var(--lens-ink, #071312);
 }
 
 .mode-chip {
@@ -518,7 +518,7 @@ body.mirrored #displayers {
   padding: 2px 5px;
   border-radius: 4px;
   background: rgba(0, 0, 0, 0.56);
-  color: #9a9a9a;
+  color: var(--s-dim, #9a9a9a);
   font-size: 10px;
   pointer-events: none;
 }
@@ -528,7 +528,7 @@ body.mirrored #displayers {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  background: #101010;
+  background: var(--s-bg, #101010);
   outline: 0;
 }
 
@@ -552,14 +552,14 @@ body.mirrored #displayers {
 
 body.anchors-visible #history-grid {
   left: 33.3333%;
-  border-left: 1px solid rgba(46, 215, 210, 0.18);
+  border-left: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 body.mirrored.anchors-visible #history-grid {
   left: 0;
   right: 33.3333%;
   border-left: 0;
-  border-right: 1px solid rgba(46, 215, 210, 0.18);
+  border-right: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 #anchor-column {
@@ -569,11 +569,11 @@ body.mirrored.anchors-visible #history-grid {
   width: 33.3333%;
   display: none;
   padding: 3px;
-  border-right: 1px solid rgba(46, 215, 210, 0.28);
-  background: #0d1414;
+  border-right: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  background: var(--s-bg, #0d1414);
   box-shadow:
     inset -1px 0 0 rgba(255, 255, 255, 0.05),
-    inset 0 0 0 1px rgba(46, 215, 210, 0.08);
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 8%, transparent);
   overflow: hidden;
 }
 
@@ -584,10 +584,10 @@ body.anchors-visible #anchor-column {
 body.mirrored #anchor-column {
   inset: 0 0 0 auto;
   border-right: 0;
-  border-left: 1px solid rgba(46, 215, 210, 0.28);
+  border-left: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
   box-shadow:
     inset 1px 0 0 rgba(255, 255, 255, 0.05),
-    inset 0 0 0 1px rgba(46, 215, 210, 0.08);
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 #anchor-grid {
@@ -605,32 +605,32 @@ body.mirrored #anchor-column {
   position: relative;
   min-width: 0;
   min-height: 0;
-  border: 1px solid rgba(116, 231, 226, 0.22);
+  border: 1px solid color-mix(in srgb, var(--view-bright, rgb(116, 231, 226)) 22%, transparent);
   border-radius: 3px;
   overflow: hidden;
   display: flex;
   align-items: stretch;
   justify-content: center;
   padding: 0;
-  color: #f1f1f1;
+  color: var(--s-text, #f1f1f1);
   cursor: pointer;
   isolation: isolate;
-  background: #151d1d;
+  background: var(--s-panel, #151d1d);
   box-shadow:
     inset 0 0 0 1px rgba(0, 0, 0, 0.42),
-    inset 0 0 18px rgba(46, 215, 210, 0.08);
+    inset 0 0 18px color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .anchor-item:hover {
-  border-color: rgba(116, 231, 226, 0.56);
+  border-color: color-mix(in srgb, var(--view-bright, rgb(116, 231, 226)) 56%, transparent);
   filter: brightness(1.06);
 }
 
 .anchor-item.selected {
-  border-color: rgba(46, 215, 210, 0.86);
+  border-color: color-mix(in srgb, var(--accent) 86%, transparent);
   box-shadow:
-    inset 0 0 0 1px rgba(46, 215, 210, 0.35),
-    0 0 0 1px rgba(46, 215, 210, 0.16);
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
 .anchor-item::before {
@@ -653,16 +653,16 @@ body.mirrored #anchor-column {
     radial-gradient(circle at var(--shape-p1, 24% 26%), var(--shape-a) 0 var(--shape-s1, 16%), transparent calc(var(--shape-s1, 16%) + 1%)),
     radial-gradient(circle at var(--shape-p2, 74% 70%), var(--shape-b) 0 var(--shape-s2, 22%), transparent calc(var(--shape-s2, 22%) + 1%)),
     conic-gradient(from var(--shape-angle, 35deg) at var(--shape-p3, 58% 42%), transparent 0 17%, var(--shape-c) 18% 33%, transparent 34% 100%),
-    linear-gradient(135deg, var(--shape-bg), #121818);
+    linear-gradient(135deg, var(--shape-bg), var(--s-panel, #121818));
 }
 
 .anchor-shape-preview {
   position: relative;
   width: 34px;
   height: 26px;
-  border: 1px solid rgba(116, 231, 226, 0.22);
+  border: 1px solid color-mix(in srgb, var(--view-bright, rgb(116, 231, 226)) 22%, transparent);
   border-radius: 4px;
-  background: #151d1d;
+  background: var(--s-panel, #151d1d);
   overflow: hidden;
   cursor: pointer;
 }
@@ -675,11 +675,11 @@ body.mirrored #anchor-column {
     radial-gradient(circle at var(--shape-p1, 24% 26%), var(--shape-a) 0 var(--shape-s1, 16%), transparent calc(var(--shape-s1, 16%) + 1%)),
     radial-gradient(circle at var(--shape-p2, 74% 70%), var(--shape-b) 0 var(--shape-s2, 22%), transparent calc(var(--shape-s2, 22%) + 1%)),
     conic-gradient(from var(--shape-angle, 35deg) at var(--shape-p3, 58% 42%), transparent 0 17%, var(--shape-c) 18% 33%, transparent 34% 100%),
-    linear-gradient(135deg, var(--shape-bg), #121818);
+    linear-gradient(135deg, var(--shape-bg), var(--s-panel, #121818));
 }
 
 .anchor-shape-preview:hover {
-  border-color: rgba(116, 231, 226, 0.58);
+  border-color: color-mix(in srgb, var(--view-bright, rgb(116, 231, 226)) 58%, transparent);
   filter: brightness(1.08);
 }
 
@@ -689,7 +689,7 @@ body.mirrored #anchor-column {
   padding: 0;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 4px;
-  background: #101010;
+  background: var(--s-bg, #101010);
   overflow: hidden;
   cursor: pointer;
 }
@@ -703,7 +703,7 @@ body.mirrored #anchor-column {
   background:
     linear-gradient(45deg, rgba(255, 255, 255, 0.04) 25%, transparent 25% 75%, rgba(255, 255, 255, 0.04) 75%),
     linear-gradient(45deg, rgba(255, 255, 255, 0.04) 25%, transparent 25% 75%, rgba(255, 255, 255, 0.04) 75%),
-    #111;
+    var(--s-bg, #111);
   background-position: 0 0, 5px 5px, 0 0;
   background-size: 10px 10px;
 }
@@ -718,7 +718,7 @@ body.mirrored #anchor-column {
 
 .anchor-shape-0 {
   --shape-bg: #102223;
-  --shape-a: rgba(46, 215, 210, 0.58);
+  --shape-a: color-mix(in srgb, var(--accent) 58%, transparent);
   --shape-b: rgba(85, 128, 255, 0.46);
   --shape-c: rgba(255, 255, 255, 0.12);
 }
@@ -818,23 +818,23 @@ body.mirrored #anchor-column {
   z-index: 4;
   width: 28px;
   height: 24px;
-  border: 1px solid rgba(46, 215, 210, 0.22);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   border-radius: 5px;
-  background: rgba(8, 18, 18, 0.72);
-  color: #7eaaa8;
+  background: color-mix(in srgb, var(--s-bg, rgb(8, 18, 18)) 72%, transparent);
+  color: var(--view-quiet, #7eaaa8);
   backdrop-filter: blur(6px);
   cursor: pointer;
 }
 
 #btn-clear-anchors:hover {
-  color: #e9fffd;
-  background: rgba(27, 56, 55, 0.9);
+  color: var(--s-text, #e9fffd);
+  background: color-mix(in srgb, var(--view-quiet-dim, rgb(27, 56, 55)) 90%, transparent);
 }
 
 .history-item {
   min-width: 0;
   min-height: 0;
-  border: 1px solid #050505;
+  border: 1px solid var(--s-line-soft, #050505);
   border-radius: 0;
   background: var(--panel-2);
   overflow: hidden;
@@ -850,7 +850,7 @@ body.mirrored #anchor-column {
 }
 
 .history-item.selected {
-  border-color: rgba(46, 215, 210, 0.78);
+  border-color: color-mix(in srgb, var(--accent) 78%, transparent);
   background: var(--accent-soft);
 }
 
@@ -864,7 +864,7 @@ body.mirrored #anchor-column {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #6b5560;
+  color: var(--s-faint, #6b5560);
   font-size: 22px;
   pointer-events: none;
 }
@@ -873,10 +873,10 @@ body.mirrored #anchor-column {
   position: relative;
   background: repeating-linear-gradient(
     45deg,
-    #151013,
-    #151013 6px,
-    #191216 6px,
-    #191216 12px
+    var(--s-bg, #151013),
+    var(--s-bg, #151013) 6px,
+    var(--s-panel, #191216) 6px,
+    var(--s-panel, #191216) 12px
   );
 }
 
@@ -902,7 +902,7 @@ body.previews-fill .history-thumb {
 .history-text {
   width: 100%;
   padding: 7px 8px;
-  color: #eeeeee;
+  color: var(--s-text, #eeeeee);
   font: 12px Consolas, "Cascadia Mono", monospace;
   line-height: 1.26;
   overflow: hidden;
@@ -919,15 +919,15 @@ body.previews-fill .history-thumb {
   height: 24px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 5px;
-  background: rgba(8, 8, 8, 0.64);
-  color: #686868;
+  background: color-mix(in srgb, var(--s-sunken, rgb(8, 8, 8)) 64%, transparent);
+  color: var(--s-faint, #686868);
   backdrop-filter: blur(6px);
   cursor: pointer;
 }
 
 #btn-clear:hover {
-  color: #e8e8e8;
-  background: rgba(38, 38, 38, 0.86);
+  color: var(--s-text, #e8e8e8);
+  background: color-mix(in srgb, var(--s-raised, rgb(38, 38, 38)) 86%, transparent);
 }
 
 /* "Hide clipboard items" cover. Purely visual: capture, history and the displayers keep
@@ -942,15 +942,15 @@ body.previews-fill .history-thumb {
   height: 24px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 5px;
-  background: rgba(8, 8, 8, 0.64);
-  color: #686868;
+  background: color-mix(in srgb, var(--s-sunken, rgb(8, 8, 8)) 64%, transparent);
+  color: var(--s-faint, #686868);
   backdrop-filter: blur(6px);
   cursor: pointer;
 }
 
 #btn-cover-items:hover {
-  color: #e8e8e8;
-  background: rgba(38, 38, 38, 0.86);
+  color: var(--s-text, #e8e8e8);
+  background: color-mix(in srgb, var(--s-raised, rgb(38, 38, 38)) 86%, transparent);
 }
 
 /* Mirrored with anchors showing, the anchor column sits on the RIGHT, under these buttons —
@@ -964,9 +964,9 @@ body.mirrored.anchors-visible #btn-cover-items {
 }
 
 body.items-covered #btn-cover-items {
-  color: #e9fffd;
-  border-color: rgba(46, 215, 210, 0.55);
-  background: rgba(27, 56, 55, 0.9);
+  color: var(--s-text, #e9fffd);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--view-quiet-dim, rgb(27, 56, 55)) 90%, transparent);
 }
 
 #items-cover {
@@ -974,7 +974,7 @@ body.items-covered #btn-cover-items {
   inset: 0;
   z-index: 3;
   display: none;
-  background: repeating-linear-gradient(45deg, #111111, #111111 8px, #141414 8px, #141414 16px);
+  background: repeating-linear-gradient(45deg, var(--s-bg, #111111), var(--s-bg, #111111) 8px, var(--s-bg, #141414) 8px, var(--s-bg, #141414) 16px);
 }
 
 body.items-covered #items-cover {
@@ -1002,7 +1002,7 @@ body.items-covered .displayer::after {
   position: absolute;
   inset: 0;
   z-index: 1;
-  background: repeating-linear-gradient(45deg, #151515, #151515 8px, #181818 8px, #181818 16px);
+  background: repeating-linear-gradient(45deg, var(--s-panel, #151515), var(--s-panel, #151515) 8px, var(--s-panel, #181818) 8px, var(--s-panel, #181818) 16px);
 }
 
 #empty-history {
@@ -1010,7 +1010,7 @@ body.items-covered .displayer::after {
   inset: 0;
   display: grid;
   place-items: center;
-  color: #393939;
+  color: var(--s-line-hover, #393939);
   font-size: 13px;
   pointer-events: none;
 }
@@ -1038,7 +1038,7 @@ body.mirrored.anchors-visible #empty-history {
   padding: 4px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
-  background: rgba(20, 20, 20, 0.98);
+  background: color-mix(in srgb, var(--s-bg, rgb(20, 20, 20)) 98%, transparent);
   box-shadow: 0 16px 42px rgba(0, 0, 0, 0.45);
 }
 
@@ -1052,14 +1052,14 @@ body.mirrored.anchors-visible #empty-history {
   border-radius: 4px;
   padding: 0 8px;
   background: transparent;
-  color: #c9c9c9;
+  color: var(--s-soft, #c9c9c9);
   text-align: left;
   cursor: pointer;
 }
 
 #context-menu button:hover {
   background: rgba(255, 255, 255, 0.08);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 #context-menu button.checked {
@@ -1067,7 +1067,7 @@ body.mirrored.anchors-visible #empty-history {
 }
 
 #context-menu button:disabled {
-  color: #595959;
+  color: var(--s-faint, #595959);
   cursor: default;
 }
 
@@ -1099,7 +1099,7 @@ body.mirrored.anchors-visible #empty-history {
   flex-direction: column;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
-  background: rgba(20, 20, 20, 0.98);
+  background: color-mix(in srgb, var(--s-bg, rgb(20, 20, 20)) 98%, transparent);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
   overflow: hidden;
 }
@@ -1141,7 +1141,7 @@ body.mirrored.anchors-visible #empty-history {
 }
 
 .overlay-add:hover {
-  background: rgba(46, 215, 210, 0.24);
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
 .overlay-close {
@@ -1193,8 +1193,8 @@ body.mirrored.anchors-visible #empty-history {
 }
 
 .anchor-editor.focused {
-  border-color: rgba(46, 215, 210, 0.56);
-  box-shadow: inset 0 0 0 1px rgba(46, 215, 210, 0.14);
+  border-color: color-mix(in srgb, var(--accent) 56%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .anchor-editor input[type="checkbox"] {
@@ -1216,7 +1216,7 @@ body.mirrored.anchors-visible #empty-history {
 }
 
 .anchor-editor input[type="text"]:focus {
-  border-color: rgba(46, 215, 210, 0.6);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
 }
 
 .anchor-editor .emoji-input {
@@ -1230,18 +1230,18 @@ body.mirrored.anchors-visible #empty-history {
   border: 1px solid rgba(255, 255, 255, 0.11);
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.05);
-  color: #dedede;
+  color: var(--s-soft, #dedede);
   padding: 0 7px;
   cursor: pointer;
 }
 
 .anchor-editor button:hover {
   background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
+  color: var(--s-text, #ffffff);
 }
 
 .anchor-editor button:disabled {
-  color: #5d5d5d;
+  color: var(--s-faint, #5d5d5d);
   cursor: default;
 }
 
@@ -1272,9 +1272,9 @@ body.mirrored.anchors-visible #empty-history {
 .anchor-editor.dragging {
   cursor: grabbing;
   opacity: 0.92;
-  border-color: rgba(46, 215, 210, 0.6);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
-  background: rgba(46, 215, 210, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 body.anchor-dragging {
@@ -1336,7 +1336,7 @@ body.anchor-dragging {
   padding: 1px 5px;
   border-radius: 3px;
   background: rgba(0, 0, 0, 0.6);
-  color: #cfcfcf;
+  color: var(--s-soft, #cfcfcf);
   font-size: 10px;
 }
 
@@ -1349,7 +1349,7 @@ body.anchor-dragging {
   border: 0;
   border-radius: 4px;
   background: rgba(0, 0, 0, 0.6);
-  color: #dddddd;
+  color: var(--s-soft, #dddddd);
   cursor: pointer;
   opacity: 0;
   transition: opacity 0.1s;
@@ -1361,7 +1361,7 @@ body.anchor-dragging {
 
 .pool-remove:hover {
   background: var(--danger);
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 .pool-add {
@@ -1387,8 +1387,8 @@ body.anchor-dragging {
   transform: translateX(-50%);
   padding: 6px 12px;
   border-radius: 5px;
-  background: rgba(26, 26, 26, 0.92);
-  color: #eeeeee;
+  background: color-mix(in srgb, var(--s-panel, rgb(26, 26, 26)) 92%, transparent);
+  color: var(--s-text, #eeeeee);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.16s;
