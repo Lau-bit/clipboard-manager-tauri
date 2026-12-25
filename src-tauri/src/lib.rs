@@ -2867,7 +2867,7 @@ async fn open_image_window(
     .resizable(true)
     .shadow(true)
     .always_on_top(settings.image_windows_always_on_top)
-    .background_color(Color(11, 11, 11, 255))
+    .background_color(Color(17, 17, 17, 255)) // Onyx +2, as in tauri.conf.json
     // Must match the main window's `additionalBrowserArgs` (see tauri.conf.json):
     // WebView2 shares one environment per unique arg set across the whole process, so
     // a second webview with different args fails to initialize and comes up blank.

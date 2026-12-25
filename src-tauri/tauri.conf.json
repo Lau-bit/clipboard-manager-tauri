@@ -17,7 +17,7 @@
         "minWidth": 520,
         "minHeight": 360,
         "decorations": false,
-        "backgroundColor": "#0b0b0b",
+        "backgroundColor": "#111111",
         "resizable": true,
         "visible": false,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI --disable-gpu"
