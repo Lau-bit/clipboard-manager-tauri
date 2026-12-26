@@ -931,7 +931,7 @@ function endPan(displayer) {
   displayer.isPanning = false;
 }
 
-function addHistoryItem(item) {
+function addHistoryItem(item, { animate = true } = {}) {
   if (!item?.fingerprint) return;
   // The same content copied again while it is already the newest AND selected changes
   // nothing. If something else is selected, fall through: a fresh copy has to come back to
@@ -952,7 +952,8 @@ function addHistoryItem(item) {
   state.selectedItemSnapshot = item;
   showItemInClipboardDisplayers(item);
   renderAnchors();
-  renderHistory();
+  if (animate) tileMotion.arrive(item.id, renderHistory);
+  else renderHistory();
 }
 
 function showItemInClipboardDisplayers(item) {
@@ -1189,8 +1190,8 @@ async function copyAndRaise(item) {
   state.selectedId = item.id;
   state.selectedItemSnapshot = item;
   renderAnchors();
-  renderHistory();
-  showToast('Copied');
+  // The tile itself says it was copied; in words only when it cannot.
+  if (!tileMotion.copied(item.id, renderHistory)) showToast('Copied');
 }
 
 // Double-click: images open in their own floating viewer window; text still copies.
@@ -2066,7 +2067,8 @@ async function drainClipboardQueue() {
   state.drainStartedAt = Date.now();
   try {
     const items = await window.clipboardAPI.drainClipboardItems();
-    for (const item of items) addHistoryItem(item);
+    // A backlog (after a sleep, say) comes in at once; only its newest item is shown arriving.
+    items.forEach((item, i) => addHistoryItem(item, { animate: i === items.length - 1 }));
   } catch {
     // Clipboard contention is normal on Windows; the next tick gets another chance.
   } finally {
@@ -2097,6 +2099,7 @@ function recoverClipboardDrain() {
 
 async function startClipboardDrain() {
   await drainClipboardQueue();
+  tileMotion.start();
   try {
     state.clipboardUnlisten = await window.clipboardAPI.onClipboardItemsReady(drainClipboardQueue);
   } catch {
@@ -2475,6 +2478,10 @@ async function init() {
   buildDisplayers();
   bindChrome();
   bindKeyboard();
+  motion.menu(document.getElementById('animation-menu'), [
+    { id: 'copy', label: 'Copied item', title: 'Copying an item presses its tile and runs a line along it, instead of a "Copied" message' },
+    { id: 'arrive', label: 'New item', title: 'A new item inks in while the others make room for it' },
+  ], 'settings-action');
   setActiveDisplayer(state.settings.activeDisplayer);
   renderAnchors();
   renderHistory();

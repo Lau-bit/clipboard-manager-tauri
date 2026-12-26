@@ -198,6 +198,11 @@ button {
   color: var(--s-text, #ffffff);
 }
 
+#animation-menu {
+  display: grid;
+  gap: 4px;
+}
+
 .settings-note {
   padding: 2px 8px 0;
   color: var(--muted);
