@@ -32,7 +32,9 @@ use tauri::{
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 #[cfg(windows)]
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+};
 #[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -312,6 +314,9 @@ struct Settings {
     hide_topbar_on_startup: bool,
     #[serde(default = "default_true")]
     remember_window_position: bool,
+    // Paint Windows' 1px outline in the page colour, so tiled apps sit flush.
+    #[serde(default = "default_true")]
+    hide_window_border: bool,
     #[serde(default)]
     expand_borderless_edges: bool,
     #[serde(default = "default_attention_anchors_enabled")]
@@ -383,6 +388,7 @@ impl Default for Settings {
             topbar_visible: true,
             hide_topbar_on_startup: false,
             remember_window_position: true,
+            hide_window_border: true,
             expand_borderless_edges: false,
             attention_anchors_enabled: true,
             attention_anchors: default_attention_anchors(),
@@ -467,6 +473,9 @@ struct AppState {
     own_clipboard_write_active: AtomicBool,
     window_shown: AtomicBool,
     image_window_counter: AtomicUsize,
+    /// Colour of the windows' 1px outline; `None` leaves it to Windows. Image windows opened
+    /// later take it too.
+    window_border: Mutex<Option<u32>>,
     /// Floating image window label -> source file path.
     image_paths: Mutex<HashMap<String, String>>,
     /// Floating image window label -> the app window that opened it.
@@ -491,6 +500,7 @@ impl Default for AppState {
             own_clipboard_write_active: AtomicBool::new(false),
             window_shown: AtomicBool::new(false),
             image_window_counter: AtomicUsize::new(0),
+            window_border: Mutex::new(None),
             image_paths: Mutex::new(HashMap::new()),
             image_owners: Mutex::new(HashMap::new()),
             image_sources: Mutex::new(HashMap::new()),
@@ -1819,6 +1829,46 @@ fn square_window_corners(window: &WebviewWindow) {
 #[cfg(not(windows))]
 fn square_window_corners(_window: &WebviewWindow) {}
 
+/// `#rrggbb` as the `0x00BBGGRR` Windows wants.
+fn colorref(hex: &str) -> Option<u32> {
+    let digits = hex.strip_prefix('#').filter(|d| d.len() == 6)?;
+    let rgb = u32::from_str_radix(digits, 16).ok()?;
+    Some((rgb & 0xff) << 16 | (rgb & 0xff00) | rgb >> 16)
+}
+
+/// Paint Windows' 1px window outline, or hand it back to Windows (`None`).
+#[cfg(windows)]
+fn paint_window_frame(window: &WebviewWindow, border: Option<u32>) {
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    let value = border.unwrap_or(DWMWA_COLOR_DEFAULT);
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd.0 as _,
+            DWMWA_BORDER_COLOR as u32,
+            (&value as *const u32).cast(),
+            std::mem::size_of_val(&value) as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn paint_window_frame(_window: &WebviewWindow, _border: Option<u32>) {}
+
+/// Sent by the main window: its page colour, or `None` when the setting is off.
+#[tauri::command]
+fn set_window_frame(app: AppHandle, state: tauri::State<'_, AppState>, colour: Option<String>) {
+    let border = colour.as_deref().and_then(colorref);
+    if let Ok(mut current) = state.window_border.lock() {
+        *current = border;
+    }
+    for window in app.webview_windows().values() {
+        paint_window_frame(window, border);
+    }
+}
+
 /// True when the window is filling a region of the screen rather than floating freely —
 /// maximized, or snapped by drag-to-edge / Win+Arrow / Snap Layouts.
 ///
@@ -2875,6 +2925,9 @@ async fn open_image_window(
     .build()
     .map_err(|error| format!("Failed to build image window: {error}"))?;
 
+    let border = state.window_border.lock().ok().and_then(|b| *b);
+    paint_window_frame(&image_window, border);
+
     let corner_preference = Arc::new(AtomicU32::new(0));
     apply_floating_image_corners(&image_window, &corner_preference);
     let _ = set_window_bounds(
@@ -3121,6 +3174,14 @@ pub fn run() {
                     }
                 }
                 let _ = apply_window_min_size(&window, settings.displayers_enabled);
+                if settings.hide_window_border {
+                    // tauri.conf.json's backgroundColor; the page sends its theme colour.
+                    let border = colorref("#111111");
+                    if let Ok(mut current) = app.state::<AppState>().window_border.lock() {
+                        *current = border;
+                    }
+                    paint_window_frame(&window, border);
+                }
                 if settings.remember_window_position {
                     if let Some(bounds) = settings.window {
                         let _ =
@@ -3196,6 +3257,7 @@ pub fn run() {
             save_settings,
             save_window_state,
             set_displayers_enabled_window_constraint,
+            set_window_frame,
             toggle_image_windows_always_on_top,
             window_close,
             window_minimize,

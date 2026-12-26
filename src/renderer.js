@@ -96,6 +96,7 @@ const els = {
   settingHideTopbarStartup: document.getElementById('setting-hide-topbar-startup'),
   settingRememberWindowPosition: document.getElementById('setting-remember-window-position'),
   settingExpandBorderlessEdges: document.getElementById('setting-expand-borderless-edges'),
+  settingHideWindowBorder: document.getElementById('setting-hide-window-border'),
   settingAttentionAnchors: document.getElementById('setting-attention-anchors'),
   settingThumbnailFill: document.getElementById('setting-thumbnail-fill'),
   settingPortraitTopBias: document.getElementById('setting-portrait-top-bias'),
@@ -190,6 +191,7 @@ function defaultSettings() {
     topbarVisible: true,
     hideTopbarOnStartup: false,
     rememberWindowPosition: true,
+    hideWindowBorder: true,
     expandBorderlessEdges: false,
     attentionAnchorsEnabled: true,
     attentionAnchors: defaultAttentionAnchors(),
@@ -243,6 +245,7 @@ function normalizeSettings(settings) {
   next.hideTopbarOnStartup = !!next.hideTopbarOnStartup;
   next.rememberWindowPosition = next.rememberWindowPosition !== false;
   next.expandBorderlessEdges = !!next.expandBorderlessEdges;
+  next.hideWindowBorder = next.hideWindowBorder !== false;
   next.attentionAnchorsEnabled = next.attentionAnchorsEnabled !== false;
   next.attentionAnchors = normalizeAnchors(settings?.attentionAnchors || base.attentionAnchors);
   next.thumbnailZoomToFill = !!next.thumbnailZoomToFill;
@@ -539,6 +542,7 @@ function applySettingsClasses() {
   els.settingHideTopbarStartup.checked = state.settings.hideTopbarOnStartup;
   els.settingRememberWindowPosition.checked = state.settings.rememberWindowPosition;
   els.settingExpandBorderlessEdges.checked = state.settings.expandBorderlessEdges;
+  els.settingHideWindowBorder.checked = state.settings.hideWindowBorder;
   els.settingAttentionAnchors.checked = state.settings.attentionAnchorsEnabled;
   applyHistoryColumnsControl();
   applyOpenedImageSizeControl();
@@ -2274,6 +2278,13 @@ function bindChrome() {
     }
     showToast(state.settings.rememberWindowPosition ? 'Window position will restore on startup' : 'Window position restore disabled');
   });
+  els.settingHideWindowBorder.addEventListener('change', async () => {
+    state.settings.hideWindowBorder = els.settingHideWindowBorder.checked;
+    applySettingsClasses();
+    window.windowFrame.set(state.settings.hideWindowBorder);
+    await saveSettings();
+    showToast(state.settings.hideWindowBorder ? 'Windows border hidden' : 'Windows border shown');
+  });
   els.settingExpandBorderlessEdges.addEventListener('change', async () => {
     state.settings.expandBorderlessEdges = els.settingExpandBorderlessEdges.checked;
     applySettingsClasses();
@@ -2460,6 +2471,7 @@ async function init() {
   state.settings = normalizeSettings(await window.clipboardAPI.loadSettings().catch(defaultSettings));
   state.settings.topbarVisible = !state.settings.hideTopbarOnStartup;
   applySettingsClasses();
+  window.windowFrame.set(state.settings.hideWindowBorder);
   buildDisplayers();
   bindChrome();
   bindKeyboard();
