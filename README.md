@@ -5,7 +5,8 @@ A compact dark Tauri clipboard manager for Windows-focused desktop workflows. It
 ## What It Does
 
 - Watches the system clipboard for copied text, bitmap images, and image files.
-- Shows up to 18 clipboard items in a dense 3 x 6 grid.
+- Keeps the 30 newest clipboard items in a dense, edge-to-edge grid of 1-5 columns. Six rows show at a time, filled column by column from the newest; scroll, or use the arrow keys, Page Up/Down and Home/End, for the rest.
+- Shows an item's age while the pointer is on it, and its size, age, source app and saved file in the right-click menu. Clicking the file shows it in File Explorer.
 - Opens image items in floating always-on-top viewer windows.
 - Provides one or two large displayers for the selected clipboard item, a default image, or a sticky item.
 - Supports zooming, panning, checker backgrounds, default image pools, and pasted default images.
@@ -18,7 +19,7 @@ A compact dark Tauri clipboard manager for Windows-focused desktop workflows. It
 
 Attention anchors are meant as low-friction cognitive scaffolding: persistent small prompts such as "review one rough edge" or "ship a tiny fix" that remain visible beside clipboard history. They can be enabled or disabled from Settings.
 
-When enabled, the anchor column takes the leftmost clipboard column, reducing visible clipboard items from 18 to 12. Disabling anchors restores the full 18-item clipboard grid and restores any temporarily hidden items from the app's hidden-history snapshot.
+When enabled, the anchor column takes the place of one clipboard column. The items it displaces stay reachable by scrolling.
 
 Each anchor can be configured with:
 

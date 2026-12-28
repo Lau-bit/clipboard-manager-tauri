@@ -13,7 +13,7 @@
   --titlebar-h: 24px;
   --radius: 6px;
   --displayers-w: 28%;
-  --history-gap: 2px;
+  --history-gap: 1px;
 }
 
 *,
@@ -541,18 +541,33 @@ body.mirrored #displayers {
   position: absolute;
   inset: 0;
   display: grid;
-  /* --history-cols is set from JS (applyHistoryGridColumns) from the chosen column count;
-     rows are always a fixed 6. The literal fallbacks only apply before that first runs. */
+  /* Six rows fill the panel exactly and the rest is a scroll away. Each tile's cell is set in
+     renderHistory (see tileCell); --history-cols/rows in applyHistoryGridColumns. */
   grid-template-columns: repeat(var(--history-cols, 3), minmax(0, 1fr));
-  grid-template-rows: repeat(var(--history-rows, 6), minmax(0, 1fr));
-  /* Column-major: each column fills top-to-bottom before the next one starts, so the
-     leftmost column is always the most recent 6 items, the next column the 6 before
-     that, and so on. Safe now that rows are pinned at a fixed 6 (see above) — a column
-     can never hold more than 6 items, so it's forced to spill into the next column
-     rather than absorbing everything itself. */
-  grid-auto-flow: column;
+  grid-auto-rows: calc((100% - (var(--history-rows, 6) - 1) * var(--history-gap)) / var(--history-rows, 6));
   gap: var(--history-gap);
-  overflow: hidden;
+  overflow: hidden auto;
+  overflow-anchor: none;
+}
+
+/* Do not add the standard scrollbar-width/-color here: they switch these rules off. */
+#history-grid::-webkit-scrollbar {
+  width: 4px;
+}
+
+#history-grid::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#history-grid::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--text) 26%, transparent);
+}
+
+#history-grid::-webkit-scrollbar-thumb:hover,
+#history-grid::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--text) 60%, transparent);
 }
 
 body.anchors-visible #history-grid {
@@ -631,7 +646,7 @@ body.mirrored #anchor-column {
   filter: brightness(1.06);
 }
 
-.anchor-item.selected {
+body.selection-shown .anchor-item.selected {
   border-color: color-mix(in srgb, var(--accent) 86%, transparent);
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent),
@@ -837,9 +852,11 @@ body.mirrored #anchor-column {
 }
 
 .history-item {
+  position: relative;
   min-width: 0;
   min-height: 0;
-  border: 1px solid var(--s-line-soft, #050505);
+  padding: 0;
+  border: 0;
   border-radius: 0;
   background: var(--panel-2);
   overflow: hidden;
@@ -847,16 +864,48 @@ body.mirrored #anchor-column {
   align-items: stretch;
   justify-content: center;
   cursor: pointer;
+  /* Hover and selection are drawn over the content, so they cost it no room. */
+  outline: 0 solid transparent;
 }
 
 .history-item:hover {
-  border-color: rgba(255, 255, 255, 0.2);
+  outline: 1px solid rgba(255, 255, 255, 0.28);
+  outline-offset: -1px;
   background: var(--panel-3);
 }
 
-.history-item.selected {
-  border-color: color-mix(in srgb, var(--accent) 78%, transparent);
-  background: var(--accent-soft);
+/* Quiet on purpose, and only after a click or an arrow key (see showSelection). */
+body.selection-shown .history-item.selected {
+  outline: 1px solid color-mix(in srgb, var(--accent) 80%, transparent);
+  outline-offset: -1px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--panel-2));
+}
+
+/* Age, only while the pointer is on the tile. */
+.history-meta {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  max-width: calc(100% - 8px);
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.74);
+  color: #f2f2f2;
+  font-size: 11px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.history-item:hover .history-meta:not(:empty) {
+  visibility: visible;
+}
+
+body.items-covered .history-item .history-meta {
+  visibility: hidden;
 }
 
 /* The cached file behind an image item can disappear (the cache is wiped at startup and
@@ -875,7 +924,6 @@ body.mirrored #anchor-column {
 }
 
 .history-item.missing-image {
-  position: relative;
   background: repeating-linear-gradient(
     45deg,
     var(--s-bg, #151013),
@@ -905,14 +953,34 @@ body.previews-fill .history-thumb {
 }
 
 .history-text {
-  width: 100%;
-  padding: 7px 8px;
+  /* Margin, not padding: a clamped box paints the next line into its own padding. Height is
+     left to the clamp for the same reason. */
+  flex: 1;
+  align-self: flex-start;
+  min-width: 0;
+  margin: 2px 4px 3px 5px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--lines-small, 5);
   color: var(--s-text, #eeeeee);
-  font: 12px Consolas, "Cascadia Mono", monospace;
-  line-height: 1.26;
+  font: 12px/15px Consolas, "Cascadia Mono", monospace;
+  text-align: left;
+  tab-size: 2;
   overflow: hidden;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.history-text.text-medium {
+  -webkit-line-clamp: var(--lines-medium, 4);
+  font-size: 14px;
+  line-height: 18px;
+}
+
+.history-text.text-large {
+  -webkit-line-clamp: var(--lines-large, 3);
+  font-size: 18px;
+  line-height: 23px;
 }
 
 #btn-clear {
@@ -1074,6 +1142,40 @@ body.mirrored.anchors-visible #empty-history {
 #context-menu button:disabled {
   color: var(--s-faint, #595959);
   cursor: default;
+}
+
+#context-menu .menu-data {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 3px 8px;
+  color: var(--s-soft, #c9c9c9);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: default;
+}
+
+#context-menu .menu-data span:first-child {
+  color: var(--muted);
+}
+
+#context-menu .menu-data span:last-child {
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#context-menu .menu-file {
+  height: auto;
+  cursor: pointer;
+}
+
+#context-menu .menu-file:not(:disabled) span:last-child {
+  color: var(--accent);
+}
+
+#context-menu .menu-file:hover:not(:disabled) span:last-child {
+  text-decoration: underline;
 }
 
 #context-menu .menu-separator {

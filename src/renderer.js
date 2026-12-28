@@ -14,16 +14,14 @@ const ANCHOR_SHAPE_VARIANTS = 6;
 const DEFAULT_ANCHOR_COUNT = 6;
 // Anchors are unlimited, but only this many may be active (shown in the column) at once.
 const MAX_ACTIVE_ANCHORS = 6;
-// The clipboard history grid always has a fixed 6 rows; the user picks how many columns
-// (1-5), which is what actually determines how many items are visible at once (columns * 6).
-// When the anchor column is showing, it eats one column's worth of width, so the effective
-// column count (and therefore capacity) drops by 1, floored at 1 (see effectiveHistoryColumns).
+// The history grid shows 6 rows at a time and scrolls to the rest; the user picks how many
+// columns (1-5). When the anchor column is showing, it eats one column's worth of width, so the
+// effective column count drops by 1, floored at 1 (see effectiveHistoryColumns).
 const HISTORY_ROWS = 6;
 const HISTORY_COLUMNS_MIN = 1;
 const HISTORY_COLUMNS_MAX = 5;
 const HISTORY_COLUMNS_DEFAULT = 3;
-// Max items ever retained in state.history, across every possible column choice, so raising
-// the column count later doesn't need to wait for fresh clipboard captures to catch up.
+// Max items ever retained in state.history, all of them reachable by scrolling.
 const HISTORY_LIMIT = HISTORY_COLUMNS_MAX * HISTORY_ROWS;
 // History-thumbnail "fill bias": each nudge shifts the cover crop by 1px of the source image,
 // computed per thumbnail (see applyThumbBias). The amount is stored in source-image pixels and
@@ -53,6 +51,14 @@ const OPENED_IMAGE_SCREEN_CAP_DEFAULT = 45;
 // and `title` hands the whole string to the OS tooltip.
 const PREVIEW_TEXT_MAX = 2000;
 const TOOLTIP_TEXT_MAX = 400;
+// Tile text steps up in size when there is little of it. Mirrored by .text-large / .text-medium
+// in styles.css; line heights are in px there so whole lines can be counted here.
+const TILE_TEXT_LARGE_MAX = 28;
+const TILE_TEXT_MEDIUM_MAX = 80;
+const TILE_LINE_HEIGHTS = { large: 23, medium: 18, small: 15 };
+const TILE_TEXT_MARGIN_Y = 5;
+// Thumbnails used to fit in a 360px box, and saved fill-bias amounts were tuned against that.
+const BIAS_REFERENCE_EDGE = 360;
 const DISPLAYER_TEXT_MAX = 50000;
 // Anchor emoji are capped by CODE POINT, not by UTF-16 unit: slicing mid-surrogate leaves a
 // lone half that renders as a replacement glyph and gets persisted that way.
@@ -66,6 +72,26 @@ function clamp(value, min, max) {
 function excerpt(text, limit) {
   if (!text) return '';
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+// What a tile shows of a text item: no blank lines or trailing space eating its few rows.
+function tileText(item) {
+  return excerpt(item.text, PREVIEW_TEXT_MAX).replace(/^(?:[^\S\n]*\n)+/, '').trimEnd();
+}
+
+function timeAgo(timestamp) {
+  const minutes = Math.floor((Date.now() - Number(timestamp)) / 60000);
+  if (!Number.isFinite(minutes)) return '';
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} day${days === 1 ? '' : 's'} ago`;
+}
+
+function pixelSize(item) {
+  return item.kind === 'image' && item.width && item.height ? `${item.width} × ${item.height} px` : '';
 }
 
 // Truncate by code point so an emoji is never cut in half. `String.prototype.slice` counts
@@ -441,10 +467,6 @@ function fullSlotCount() {
   return (state.settings.historyColumns || HISTORY_COLUMNS_DEFAULT) * HISTORY_ROWS;
 }
 
-function visibleHistoryItems() {
-  return state.history.slice(0, effectiveHistoryColumns() * HISTORY_ROWS);
-}
-
 function hiddenHistoryItems() {
   return state.history.slice(anchorVisibleSlotCount(), fullSlotCount());
 }
@@ -477,7 +499,7 @@ async function restoreHiddenHistory() {
 
   const head = state.history.slice(0, anchorVisibleSlotCount());
   const tail = state.history.slice(anchorVisibleSlotCount());
-  state.history = [...head, ...restored, ...tail].slice(0, fullSlotCount());
+  state.history = [...head, ...restored, ...tail].slice(0, state.settings.maxHistory);
 }
 
 function scheduleWindowSave() {
@@ -619,7 +641,8 @@ function applyThumbBias(image) {
   const maxY = (natH * scale - boxH) / 2;
 
   const direction = state.settings.thumbnailFillBiasDirection;
-  const userShift = (state.settings.thumbnailFillBiasAmount || 0) * scale;
+  const biasUnit = Math.max(1, Math.max(natW, natH) / BIAS_REFERENCE_EDGE);
+  const userShift = (state.settings.thumbnailFillBiasAmount || 0) * biasUnit * scale;
   let offsetX = 0;
   let offsetY = 0;
   // Manual bias: +x reveals the left edge, +y reveals the top edge.
@@ -947,13 +970,14 @@ function addHistoryItem(item, { animate = true } = {}) {
   // for. This used to be skipped whenever anything was selected, and since the very first
   // capture of a session set the selection itself, in practice the clipboard displayers
   // stopped following the clipboard after one copy and only resumed after Escape.
+  showSelection(false);
   state.selectedAnchorId = null;
   state.selectedId = item.id;
   state.selectedItemSnapshot = item;
   showItemInClipboardDisplayers(item);
   renderAnchors();
-  if (animate) tileMotion.arrive(item.id, renderHistory);
-  else renderHistory();
+  if (animate) tileMotion.arrive(item.id, renderHistoryFromTop);
+  else renderHistoryFromTop();
 }
 
 function showItemInClipboardDisplayers(item) {
@@ -979,21 +1003,57 @@ function applyHistoryColumnsControl() {
   });
 }
 
+// Where an item sits. Each screenful of 6 rows fills column by column: the newest 6 down the
+// left, the next 6 beside them, and so on; then the next screenful starts below.
+function tileCell(index) {
+  const perScreen = effectiveHistoryColumns() * HISTORY_ROWS;
+  const inScreen = index % perScreen;
+  return {
+    row: Math.floor(index / perScreen) * HISTORY_ROWS + (inScreen % HISTORY_ROWS),
+    column: Math.floor(inScreen / HISTORY_ROWS),
+  };
+}
+
 function renderHistory() {
   els.body.classList.toggle('anchors-visible', anchorColumnVisible());
   applyHistoryGridColumns();
-  const visibleItems = visibleHistoryItems();
+  const visibleItems = state.history;
   els.body.classList.toggle('has-history', visibleItems.length > 0);
   const existingNodes = new Map(
     [...els.historyGrid.children].map(node => [node.dataset.itemId, node])
   );
-  const nodes = visibleItems.map(item => {
+  const nodes = visibleItems.map((item, index) => {
     const node = existingNodes.get(item.id) || createHistoryNode(item);
     updateHistoryNode(node, item);
+    const { row, column } = tileCell(index);
+    node.style.gridArea = `${row + 1} / ${column + 1}`;
     return node;
   });
+  const { scrollTop } = els.historyGrid;
   els.historyGrid.replaceChildren(...nodes);
+  els.historyGrid.scrollTop = scrollTop;
   scheduleHiddenHistorySave();
+}
+
+// For changes that put an item first: that is where the selection went, so show it.
+function renderHistoryFromTop() {
+  renderHistory();
+  els.historyGrid.scrollTop = 0;
+}
+
+// Text tiles end on a whole line with an ellipsis, so the number of lines that fit has to
+// follow the tile height.
+function fitTileText() {
+  const tileHeight = (els.historyGrid.clientHeight - (HISTORY_ROWS - 1)) / HISTORY_ROWS;
+  for (const [size, lineHeight] of Object.entries(TILE_LINE_HEIGHTS)) {
+    const lines = Math.max(1, Math.floor((tileHeight - TILE_TEXT_MARGIN_Y) / lineHeight));
+    els.historyGrid.style.setProperty(`--lines-${size}`, lines);
+  }
+}
+
+function scrollSelectionIntoView({ smooth = true } = {}) {
+  const node = [...els.historyGrid.children].find(child => child.dataset.itemId === state.selectedId);
+  node?.scrollIntoView({ block: 'nearest', behavior: smooth ? 'smooth' : 'instant' });
 }
 
 function renderAnchors() {
@@ -1087,6 +1147,7 @@ function anchorDisplayItem(anchor) {
 
 function selectAnchor(anchor) {
   if (!validAnchor(anchor)) return;
+  showSelection(true);
   state.selectedAnchorId = anchor.id;
   state.selectedId = null;
   state.selectedItemSnapshot = null;
@@ -1127,18 +1188,21 @@ function createHistoryNode(item) {
   } else {
     const text = document.createElement('div');
     text.className = 'history-text';
-    text.textContent = excerpt(item.text, PREVIEW_TEXT_MAX);
     node.append(text);
   }
+
+  const meta = document.createElement('span');
+  meta.className = 'history-meta';
+  node.append(meta);
+  node.addEventListener('pointerenter', () => { meta.textContent = timeAgo(item.createdAt); });
 
   return node;
 }
 
 function updateHistoryNode(node, item) {
   node.classList.toggle('selected', item.id === state.selectedId);
-  node.title = item.kind === 'text'
-    ? excerpt(item.text, TOOLTIP_TEXT_MAX)
-    : `${item.width || '?'} x ${item.height || '?'}`;
+  if (item.kind === 'text') node.title = excerpt(item.text, TOOLTIP_TEXT_MAX);
+  node.querySelector('.history-meta').textContent = timeAgo(item.createdAt);
   if (item.kind === 'image') {
     const image = node.querySelector('.history-thumb');
     if (image) {
@@ -1153,9 +1217,13 @@ function updateHistoryNode(node, item) {
     }
   } else {
     const text = node.querySelector('.history-text');
-    const preview = excerpt(item.text, PREVIEW_TEXT_MAX);
+    const preview = tileText(item);
     if (text && text.textContent !== preview) {
       text.textContent = preview;
+      const oneLine = !preview.includes('\n');
+      const large = oneLine && preview.length <= TILE_TEXT_LARGE_MAX;
+      text.classList.toggle('text-large', large);
+      text.classList.toggle('text-medium', oneLine && !large && preview.length <= TILE_TEXT_MEDIUM_MAX);
     }
   }
 }
@@ -1164,7 +1232,14 @@ function selectedItem() {
   return state.history.find(item => item.id === state.selectedId) || state.selectedItemSnapshot || null;
 }
 
+// Something is always selected (the newest copy, for Ctrl+C), but it is only marked once the user
+// picks an item themselves, by clicking or with the arrow keys, and until the app loses focus.
+function showSelection(shown) {
+  els.body.classList.toggle('selection-shown', shown);
+}
+
 function selectItem(item) {
+  showSelection(true);
   state.selectedAnchorId = null;
   state.selectedId = item.id;
   state.selectedItemSnapshot = item;
@@ -1183,6 +1258,7 @@ async function copyAndRaise(item) {
     showToast('Could not copy');
     return;
   }
+  item.createdAt = Date.now(); // copied again just now, which is also why it moves to the front
   state.history = state.history.filter(existing => existing.id !== item.id);
   state.history.unshift(item);
   state.history.length = Math.min(state.history.length, state.settings.maxHistory);
@@ -1191,7 +1267,7 @@ async function copyAndRaise(item) {
   state.selectedItemSnapshot = item;
   renderAnchors();
   // The tile itself says it was copied; in words only when it cannot.
-  if (!tileMotion.copied(item.id, renderHistory)) showToast('Copied');
+  if (!tileMotion.copied(item.id, renderHistoryFromTop)) showToast('Copied');
 }
 
 // Double-click: images open in their own floating viewer window; text still copies.
@@ -1219,8 +1295,10 @@ async function openItemInViewer(item, event) {
 function deleteSelected() {
   const item = selectedItem();
   if (!item) return;
+  // The item that takes its place is selected, so deleting further down does not lose the spot.
+  const index = Math.max(0, state.history.findIndex(existing => existing.id === item.id));
   state.history = state.history.filter(existing => existing.id !== item.id);
-  const next = state.history[0] || null;
+  const next = state.history[Math.min(index, state.history.length - 1)] || null;
   state.selectedId = next?.id || null;
   state.selectedItemSnapshot = next;
   // The deleted item may still be on show in a clipboard displayer. Move those onto whatever
@@ -1273,22 +1351,53 @@ function itemForCopyShortcut() {
   return state.settings.displayersEnabled ? activeDisplayer().item : null;
 }
 
-// The grid is laid out column-first (see `grid-auto-flow: column` in styles.css), so Up/Down
-// step one cell within a column and Left/Right step a whole column — i.e. HISTORY_ROWS items.
-function moveSelection(direction) {
-  const items = visibleHistoryItems();
+// Arrow keys move the selection the way they point, one tile at a time, and the grid scrolls to
+// keep it in view. Page Up/Down move a screenful; Home/End go to the newest and oldest item.
+function moveSelection(key, { repeat = false } = {}) {
+  const items = state.history;
   if (!items.length) return;
-  const index = items.findIndex(item => item.id === state.selectedId);
-  // With nothing selected yet, the first press lands on an end item rather than skipping it.
-  const next = index < 0
-    ? (direction > 0 ? 0 : items.length - 1)
-    : clamp(index + direction, 0, items.length - 1);
-  state.selectedAnchorId = null;
-  state.selectedId = items[next].id;
-  state.selectedItemSnapshot = items[next];
-  showItemInClipboardDisplayers(items[next]);
-  renderAnchors();
-  renderHistory();
+  const last = items.length - 1;
+  // The first press only shows where the selection starts: the first tile in view.
+  const shown = els.body.classList.contains('selection-shown');
+  const index = shown ? items.findIndex(item => item.id === state.selectedId) : -1;
+  const gridTop = els.historyGrid.getBoundingClientRect().top - 1;
+  let next = Math.max(0, [...els.historyGrid.children].findIndex(node => node.getBoundingClientRect().top >= gridTop));
+  if (key === 'End') next = last;
+  else if (key === 'Home') next = 0;
+  else if (index >= 0) {
+    const cells = items.map((_, itemIndex) => tileCell(itemIndex));
+    const { row, column } = cells[index];
+    const lastRow = Math.max(...cells.map(cell => cell.row));
+    // The last screenful may be part empty: -1 when there is no tile in that cell.
+    const at = (r, c) => cells.findIndex(cell => cell.row === r && cell.column === c);
+    // Up or down into a gap lands on the nearest tile to the left in that row.
+    const vertical = rows => {
+      const target = clamp(row + rows, 0, lastRow);
+      if (target === row) return index;
+      for (let c = column; c >= 0; c -= 1) if (at(target, c) >= 0) return at(target, c);
+      return index;
+    };
+    const sideways = step => (at(row, column + step) >= 0 ? at(row, column + step) : index);
+    switch (key) {
+      case 'ArrowLeft': next = sideways(-1); break;
+      case 'ArrowRight': next = sideways(1); break;
+      case 'ArrowUp': next = vertical(-1); break;
+      case 'ArrowDown': next = vertical(1); break;
+      case 'PageUp': next = vertical(-HISTORY_ROWS); break;
+      case 'PageDown': next = vertical(HISTORY_ROWS); break;
+    }
+  }
+  showSelection(true);
+  if (next !== index) {
+    state.selectedAnchorId = null;
+    state.selectedId = items[next].id;
+    state.selectedItemSnapshot = items[next];
+    showItemInClipboardDisplayers(items[next]);
+    renderAnchors();
+    renderHistory();
+  }
+  // A held key outruns a smooth scroll, so follow it directly.
+  scrollSelectionIntoView({ smooth: !repeat });
 }
 
 async function copyDisplayed(displayer = activeDisplayer()) {
@@ -1344,6 +1453,12 @@ function openHistoryItemMenu(event, item) {
   } else if (item.kind === 'image' && item.filePath) {
     buttons.push(menuButton('Open image', false, () => openItemInViewer(item, event)));
   }
+  buttons.push(separator());
+  if (pixelSize(item)) buttons.push(menuData('Size', pixelSize(item)));
+  if (item.kind === 'text') buttons.push(menuData('Length', `${(item.text || '').length.toLocaleString('en-US')} characters`));
+  buttons.push(menuData('Copied', timeAgo(item.createdAt)));
+  if (item.sourceApp) buttons.push(menuData('From', item.sourceApp));
+  if (item.kind === 'image' && item.filePath) buttons.push(menuFile(item));
   showContextMenu(buttons, event);
 }
 
@@ -1368,6 +1483,53 @@ function menuButton(label, checked, action, disabled = false) {
     event.stopPropagation();
     els.contextMenu.classList.remove('open');
     await action();
+  });
+  return button;
+}
+
+// A line of information in the context menu, not something to click.
+function menuData(label, value) {
+  const row = document.createElement('div');
+  row.className = 'menu-data';
+  const name = document.createElement('span');
+  name.textContent = label;
+  const data = document.createElement('span');
+  data.textContent = value;
+  row.append(name, data);
+  row.addEventListener('click', event => event.stopPropagation());
+  return row;
+}
+
+// The saved file behind an image, found while the menu is already open. The line goes away when
+// there is none; a click shows the file in File Explorer.
+function menuFile(item) {
+  const button = menuButton('', false, async () => {
+    try {
+      await window.clipboardAPI.showOriginalInExplorer(item.filePath);
+    } catch (error) {
+      console.error(error);
+      showToast('The saved file is gone');
+    }
+  }, true);
+  button.className = 'menu-data menu-file';
+  const label = document.createElement('span');
+  label.textContent = 'File';
+  const name = document.createElement('span');
+  name.textContent = '…';
+  button.replaceChildren(label, name);
+  window.clipboardAPI.originalFileName(item.filePath).catch(() => null).then(fileName => {
+    if (!fileName) {
+      button.remove();
+      return;
+    }
+    name.textContent = fileName;
+    button.title = `${fileName}\nShow in File Explorer`;
+    button.disabled = false;
+    // The name widens the menu, which may now reach past the window's edge.
+    const overflow = els.contextMenu.getBoundingClientRect().right - (window.innerWidth - 4);
+    if (button.isConnected && overflow > 0) {
+      els.contextMenu.style.left = `${Math.max(4, els.contextMenu.offsetLeft - overflow)}px`;
+    }
   });
   return button;
 }
@@ -2336,8 +2498,12 @@ function bindChrome() {
     els.contextMenu.classList.remove('open');
     setSettingsOpen(false);
   });
-  // Cell size changes with the window, so the per-image px bias has to be recomputed.
-  window.addEventListener('resize', applyAllThumbBias);
+  // Cell size changes with the window, the top bar, the displayers and the scrollbar, so the
+  // per-image px bias and the text line counts have to be recomputed.
+  new ResizeObserver(() => {
+    fitTileText();
+    applyAllThumbBias();
+  }).observe(els.historyGrid);
   // The geometry save used to hang off `resize` and `blur` here. Neither is a
   // placement signal: `blur` fires when another window takes focus, when the
   // screen locks, and — the case that did the damage — when a display topology
@@ -2346,6 +2512,7 @@ function bindChrome() {
   // the end of Windows' modal size/move loop, which only a gesture the *user*
   // made ever enters. Full account:
   // D:\Users\slaur\Documents\claude-config-archive\app-window-positions-sim-racing-topology-2026-08-29.md
+  window.addEventListener('blur', () => showSelection(false));
   window.addEventListener('beforeunload', () => {
     clearTimeout(state.anchorSaveTimer);
     clearTimeout(state.pollTimer);
@@ -2414,25 +2581,20 @@ function bindKeyboard() {
       return;
     }
 
-    // Arrow keys belong to a focused slider (Opened image size) or checkbox, not the grid.
-    if (event.key.startsWith('Arrow') && event.target instanceof HTMLInputElement) return;
+    // These keys belong to a focused slider (Opened image size) or checkbox, not the grid.
+    if (/^(Arrow|Page|Home$|End$)/.test(event.key) && event.target instanceof HTMLInputElement) return;
 
     switch (event.key) {
       case 'ArrowUp':
-        event.preventDefault();
-        moveSelection(-1);
-        break;
       case 'ArrowDown':
-        event.preventDefault();
-        moveSelection(1);
-        break;
       case 'ArrowLeft':
-        event.preventDefault();
-        moveSelection(-HISTORY_ROWS);
-        break;
       case 'ArrowRight':
+      case 'PageUp':
+      case 'PageDown':
+      case 'Home':
+      case 'End':
         event.preventDefault();
-        moveSelection(HISTORY_ROWS);
+        moveSelection(event.key, { repeat: event.repeat });
         break;
       case 'Delete':
         event.preventDefault();

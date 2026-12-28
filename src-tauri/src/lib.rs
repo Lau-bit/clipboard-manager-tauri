@@ -1,5 +1,6 @@
 mod shared_style;
 mod originals;
+mod source_app;
 mod view_log;
 
 use arboard::{Clipboard, ImageData};
@@ -104,7 +105,10 @@ const HISTORY_COLUMNS_DEFAULT: u32 = 3;
 // Max items ever retained/sent to the frontend, across every possible column choice, so
 // raising the column count later doesn't need to wait for fresh clipboard captures.
 const HISTORY_LIMIT: usize = HISTORY_COLUMNS_MAX as usize * HISTORY_ROWS;
-const HISTORY_THUMB_MAX_EDGE: u32 = 360;
+// Thumbnails are sized by their SHORT side, so a tall or wide picture still has enough pixels to
+// fill a tile edge to edge; the long side is capped for full-page screenshots.
+const HISTORY_THUMB_SHORT_EDGE: u32 = 360;
+const HISTORY_THUMB_LONG_EDGE_MAX: u32 = 2400;
 // Largest "fill bias" nudge accepted for the history-thumbnail fill mode. The amount is in
 // source-image pixels (each step shifts the cover crop 1px of the image); the per-thumbnail
 // renderer clamps it to whatever crop room each image actually has, so this is just a sane cap.
@@ -423,6 +427,9 @@ struct ClipboardItem {
     height: Option<u32>,
     fingerprint: String,
     created_at: u128,
+    /// The app it was copied from, by name (source_app.rs). Absent when Windows cannot say.
+    #[serde(default)]
+    source_app: Option<String>,
 }
 
 #[derive(Debug)]
@@ -441,6 +448,9 @@ enum RawClipboardItem {
     },
     FileImage(ClipboardItem),
 }
+
+/// A clipboard read and the app it came from.
+type CapturedItem = (RawClipboardItem, Option<String>);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -655,17 +665,19 @@ fn write_rgba_png(path: &Path, width: u32, height: u32, bytes: &[u8]) -> Result<
         .map_err(|error| format!("Failed to save image: {error}"))
 }
 
-/// Largest size that fits within `max_edge` on both sides while preserving aspect ratio.
-/// `imageops::thumbnail` resizes to the *exact* dimensions it's given (it does NOT keep aspect),
-/// so passing a square target squashes non-square images — always feed it these fitted dims.
-fn thumbnail_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
-    if width <= max_edge && height <= max_edge {
-        return (width.max(1), height.max(1));
+/// Size of the history thumbnail, aspect ratio preserved, or `None` when the image is already
+/// small enough to be its own thumbnail. `imageops::thumbnail` resizes to the *exact* dimensions
+/// it's given (it does NOT keep aspect), so always feed it these fitted dims.
+fn thumbnail_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    let short = f64::from(width.min(height).max(1));
+    let long = f64::from(width.max(height).max(1));
+    let scale = (f64::from(HISTORY_THUMB_SHORT_EDGE) / short)
+        .min(f64::from(HISTORY_THUMB_LONG_EDGE_MAX) / long);
+    if scale >= 1.0 {
+        return None;
     }
-    let scale = f64::from(max_edge) / f64::from(width.max(height));
-    let scaled_width = (f64::from(width) * scale).round() as u32;
-    let scaled_height = (f64::from(height) * scale).round() as u32;
-    (scaled_width.max(1), scaled_height.max(1))
+    let scaled = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
+    Some((scaled(width), scaled(height)))
 }
 
 fn thumbnail_path_for(path: &Path) -> PathBuf {
@@ -682,13 +694,12 @@ fn save_thumbnail_from_rgba(
     height: u32,
     bytes: &[u8],
 ) -> Result<Option<String>, String> {
-    if width <= HISTORY_THUMB_MAX_EDGE && height <= HISTORY_THUMB_MAX_EDGE {
+    let Some((thumb_w, thumb_h)) = thumbnail_dimensions(width, height) else {
         return Ok(None);
-    }
+    };
     let Some(image) = RgbaImage::from_raw(width, height, bytes.to_vec()) else {
         return Ok(None);
     };
-    let (thumb_w, thumb_h) = thumbnail_dimensions(width, height, HISTORY_THUMB_MAX_EDGE);
     let thumb = imageops::thumbnail(&image, thumb_w, thumb_h);
     let thumb_path = thumbnail_path_for(path);
     write_rgba_png(&thumb_path, thumb.width(), thumb.height(), thumb.as_raw())?;
@@ -705,13 +716,12 @@ fn save_thumbnail_from_file(
         .decode()
         .map_err(|error| format!("Failed to decode clipboard image: {error}"))?
         .to_rgba8();
-    if image.width() <= HISTORY_THUMB_MAX_EDGE && image.height() <= HISTORY_THUMB_MAX_EDGE {
+    let Some((thumb_w, thumb_h)) = thumbnail_dimensions(image.width(), image.height()) else {
         return Ok(None);
-    }
+    };
     let dir = cache_dir(app)?;
     fs::create_dir_all(&dir)
         .map_err(|error| format!("Failed to create clipboard image cache: {error}"))?;
-    let (thumb_w, thumb_h) = thumbnail_dimensions(image.width(), image.height(), HISTORY_THUMB_MAX_EDGE);
     let thumb = imageops::thumbnail(&image, thumb_w, thumb_h);
     let path = dir.join(format!("clip-file-{sequence}-{created_at}-thumb.png"));
     write_rgba_png(&path, thumb.width(), thumb.height(), thumb.as_raw())?;
@@ -895,6 +905,7 @@ fn image_item_from_rgba_with_timestamp(
         height: Some(height_u32),
         fingerprint,
         created_at,
+        source_app: None,
     })
 }
 
@@ -926,6 +937,7 @@ fn text_item(sequence: u32, created_at: u128, text: String) -> Option<ClipboardI
         height: None,
         fingerprint: format!("text:{}:{}", text.len(), hash_value(&text)),
         created_at,
+        source_app: None,
     })
 }
 
@@ -991,6 +1003,7 @@ fn image_item_from_file(
         height: Some(dimensions.1),
         fingerprint,
         created_at,
+        source_app: None,
     })
 }
 
@@ -1451,16 +1464,17 @@ fn take_ignored_clipboard_sequence(app: &AppHandle, sequence: u32) -> bool {
     false
 }
 
-fn process_raw_clipboard_items(app: AppHandle, receiver: Receiver<RawClipboardItem>) {
-    for raw in receiver {
-        if let Some(item) = raw_to_clipboard_item(&app, raw) {
+fn process_raw_clipboard_items(app: AppHandle, receiver: Receiver<CapturedItem>) {
+    for (raw, source_app) in receiver {
+        if let Some(mut item) = raw_to_clipboard_item(&app, raw) {
+            item.source_app = source_app;
             push_pending_item(&app, item);
         }
     }
 }
 
 fn start_clipboard_watcher(app: AppHandle) {
-    let (sender, receiver) = mpsc::channel::<RawClipboardItem>();
+    let (sender, receiver) = mpsc::channel::<CapturedItem>();
     let worker_app = app.clone();
 
     thread::spawn(move || process_raw_clipboard_items(worker_app, receiver));
@@ -1476,7 +1490,7 @@ fn start_clipboard_watcher(app: AppHandle) {
 /// that case, so nothing marks the revision as dealt with.
 fn capture_clipboard_revision(
     app: &AppHandle,
-    sender: &mpsc::Sender<RawClipboardItem>,
+    sender: &mpsc::Sender<CapturedItem>,
     last_sequence: &mut u32,
 ) -> bool {
     let sequence = clipboard_sequence();
@@ -1492,10 +1506,19 @@ fn capture_clipboard_revision(
         return true;
     }
 
+    // Before the read, which can take a while for a large picture.
+    let moment = source_app::Moment::now();
     for attempt in 0..CLIPBOARD_READ_ATTEMPTS {
         match read_clipboard_raw(app, sequence) {
             ClipboardRead::Item(item) => {
-                let _ = sender.send(*item);
+                let source = if *last_sequence == 0 {
+                    moment.owner_only()
+                } else if let RawClipboardItem::Image { width, height, .. } = *item {
+                    moment.source(Some((width, height)))
+                } else {
+                    moment.source(None)
+                };
+                let _ = sender.send((*item, source));
                 *last_sequence = sequence;
                 return true;
             }
@@ -1524,7 +1547,7 @@ fn capture_clipboard_revision(
 /// relying on that staying true.
 struct ClipboardListenerContext {
     app: AppHandle,
-    sender: mpsc::Sender<RawClipboardItem>,
+    sender: mpsc::Sender<CapturedItem>,
     last_sequence: Cell<u32>,
     /// How many times in a row we have rescheduled a read of the same unread revision.
     recheck_rounds: Cell<u32>,
@@ -1574,7 +1597,7 @@ fn capture_or_reschedule(hwnd: HWND, context: &ClipboardListenerContext) {
 /// fixed-interval poll so the app uses no CPU while the clipboard is idle — important for a
 /// passive, always-on app.
 #[cfg(windows)]
-fn clipboard_watch_loop(app: AppHandle, sender: mpsc::Sender<RawClipboardItem>) {
+fn clipboard_watch_loop(app: AppHandle, sender: mpsc::Sender<CapturedItem>) {
     let class_name: Vec<u16> = "ClipboardManagerClipboardListener\0"
         .encode_utf16()
         .collect();
@@ -1670,7 +1693,7 @@ unsafe extern "system" fn clipboard_wndproc(
 }
 
 #[cfg(not(windows))]
-fn clipboard_watch_loop(_app: AppHandle, _sender: mpsc::Sender<RawClipboardItem>) {
+fn clipboard_watch_loop(_app: AppHandle, _sender: mpsc::Sender<CapturedItem>) {
     // Clipboard capture is Windows-only (it relies on the Win32 clipboard sequence number and
     // change notifications). On other platforms the watcher is inert.
 }
@@ -3036,6 +3059,56 @@ fn view_log_show(app: AppHandle, window: WebviewWindow, state: tauri::State<AppS
     let _ = (app, window, state);
 }
 
+/// The saved file a history image stands for. The renderer names only its own cached copy, and
+/// is told the file's name, never its path. Borrows the static app handle: see `APP`.
+fn original_of_history_image(file_path: &str) -> Option<PathBuf> {
+    let app = APP.get()?;
+    let copy = PathBuf::from(file_path);
+    if !renderer_path_allowed(app, &copy) {
+        return None;
+    }
+    let state = app.state::<AppState>();
+    let known = state.image_sources.lock().ok()?.get(&copy).cloned();
+    if let Some(known) = known.filter(|path| path.is_file()) {
+        return Some(known);
+    }
+    let copied = state.repeat_copies.lock().ok()?.get(&copy).copied();
+    let found = originals::find_screenshot(&copy, copied, &originals::screenshot_root()?)?;
+    state.image_sources.lock().ok()?.insert(copy, found.clone());
+    Some(found)
+}
+
+/// Async because finding a screenshot compares pixels, which must not hold up the main thread.
+#[tauri::command]
+async fn original_file_name(file_path: String) -> Option<String> {
+    let original = original_of_history_image(&file_path)?;
+    Some(original.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Open File Explorer on the saved file's folder, with the file selected.
+#[tauri::command]
+async fn show_original_in_explorer(file_path: String) -> Result<(), String> {
+    let original = original_of_history_image(&file_path)
+        .ok_or_else(|| "The saved file is gone.".to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(explorer_select_argument(&original))
+            .spawn()
+            .map_err(|error| format!("Failed to open File Explorer: {error}"))?;
+    }
+    #[cfg(not(windows))]
+    let _ = original;
+    Ok(())
+}
+
+/// Explorer wants backslashes (screenshot-tool's folder is configured with forward ones) and
+/// its own quoting; given anything else it silently opens Documents instead.
+fn explorer_select_argument(path: &Path) -> String {
+    format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"))
+}
+
 #[tauri::command]
 fn view_log_zoomed(window: WebviewWindow) {
     view_log::zoomed(window.label());
@@ -3249,6 +3322,8 @@ pub fn run() {
             view_log_show,
             view_log_zoomed,
             open_text_in_editor,
+            original_file_name,
+            show_original_in_explorer,
             paste_default_image,
             remove_default_image,
             save_default_window_state,
@@ -3403,5 +3478,31 @@ mod opened_size_tests {
         let low = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 0, MONITOR, FIT, AVAIL, FULL_HD);
         let min = opened_image_scale(OPENED_IMAGE_SIZE_DEFAULT, 20, MONITOR, FIT, AVAIL, FULL_HD);
         assert_eq!(low, min);
+    }
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    #[test]
+    fn selects_a_file_with_backslashes_and_quotes() {
+        let path = std::path::Path::new("D:/My shots/a, b.png");
+        assert_eq!(super::explorer_select_argument(path), r#"/select,"D:\My shots\a, b.png""#);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::thumbnail_dimensions;
+
+    #[test]
+    fn short_side_keeps_enough_pixels_to_fill_a_tile() {
+        assert_eq!(thumbnail_dimensions(1920, 1080), Some((640, 360)));
+        assert_eq!(thumbnail_dimensions(1080, 1920), Some((360, 640)));
+    }
+
+    #[test]
+    fn small_images_need_no_thumbnail_and_long_ones_are_capped() {
+        assert_eq!(thumbnail_dimensions(800, 300), None);
+        assert_eq!(thumbnail_dimensions(1200, 24_000), Some((120, 2400)));
     }
 }

@@ -44,6 +44,7 @@ const tileMotion = (() => {
 
   // Run `render`, and let every tile it moved glide from where it was seen.
   function slide(render) {
+    const scrolled = grid().scrollTop > 0;
     const from = new Map([...grid().children].map(node => [node, node.getBoundingClientRect()]));
     render();
     sliding.forEach(animation => animation.cancel());
@@ -52,7 +53,8 @@ const tileMotion = (() => {
       const was = from.get(node);
       const now = node.getBoundingClientRect();
       resting.set(node, now);
-      if (!was) continue;
+      // Back from further down the page: everything moved, so nothing usefully glides.
+      if (!was || scrolled) continue;
       const [dx, dy] = [was.left - now.left, was.top - now.top];
       if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
       // To the top of the next column: across the whole grid is a long way to fly.
@@ -89,6 +91,9 @@ const tileMotion = (() => {
     dry(box, motion.PRESS_MS / 2);
     return true;
   }
+
+  // The marks do not scroll with the tiles, so they go when the user scrolls.
+  document.addEventListener('wheel', clearMarks, { passive: true });
 
   // What is on the clipboard already when the app opens is not news.
   return { arrive, copied, start: () => { live = true; } };

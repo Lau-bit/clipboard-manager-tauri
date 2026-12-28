@@ -66,6 +66,9 @@ window.clipboardAPI = {
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
   viewLogShow: () => invoke('view_log_show').catch(() => {}),
   viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
+  // The saved file behind a history image: its name only, looked up by the cached copy's path.
+  originalFileName: filePath => invoke('original_file_name', { filePath }),
+  showOriginalInExplorer: filePath => invoke('show_original_in_explorer', { filePath }),
   openTextInEditor: text => invoke('open_text_in_editor', { text }),
   pickImage: async () => {
     const dialog = bridge()?.dialog;
