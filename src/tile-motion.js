@@ -1,15 +1,15 @@
 // Motion in the history grid (⚙ → Animations): copying an item presses its tile
-// and runs a line along it, and a new item inks in while the others make room.
+// and marks it (copy-effects.js), and a new item inks in while the others make room.
 // The feel and the switches are animations.js's. Everything is element.animate(),
 // so nothing is left behind and the resting look is styles.css's alone.
 'use strict';
 
 const tileMotion = (() => {
   const SLIDE_MS = 220;
-  const LINE_MS = 280;
   let live = false;
   let sliding = [];
   let marks = [];
+  let moves = [];
   const resting = new WeakMap(); // tile -> its place on screen when nothing moves
 
   const grid = () => document.getElementById('history-grid');
@@ -35,6 +35,9 @@ const tileMotion = (() => {
   function clearMarks() {
     marks.forEach(node => node.remove());
     marks = [];
+    // Back to its size at once: the next thing to happen measures the tiles.
+    moves.forEach(animation => animation.cancel());
+    moves = [];
   }
   const dry = (node, delay) => {
     node.animate([
@@ -84,17 +87,31 @@ const tileMotion = (() => {
     slide(render);
     const tile = tileOf(id);
     if (!seen(tile)) return false;
-    motion.press(tile);
-    const box = overlay(tile, { borderBottom: `3px solid ${motion.ink()}` });
-    box.animate({ clipPath: ['inset(0 100% 0 0)', 'inset(0 0 0 0)'] },
-      { duration: LINE_MS, delay: motion.PRESS_MS / 2, easing: motion.LEAD, fill: 'backwards' });
-    dry(box, motion.PRESS_MS / 2);
+    mark(tile);
     return true;
+  }
+
+  function mark(tile) {
+    moves = copyEffects.play(tile, () => {
+      const box = overlay(tile);
+      dry(box, motion.PRESS_MS / 2);
+      return box;
+    });
+  }
+
+  // The chosen effect on the newest item, with nothing copied (copy-abc.js).
+  function preview() {
+    const tile = grid().firstElementChild;
+    if (!seen(tile)) return;
+    clearMarks();
+    grid().scrollTop = 0;
+    resting.set(tile, tile.getBoundingClientRect());
+    mark(tile);
   }
 
   // The marks do not scroll with the tiles, so they go when the user scrolls.
   document.addEventListener('wheel', clearMarks, { passive: true });
 
   // What is on the clipboard already when the app opens is not news.
-  return { arrive, copied, start: () => { live = true; } };
+  return { arrive, copied, preview, dry, start: () => { live = true; } };
 })();

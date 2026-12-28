@@ -2641,7 +2641,7 @@ async function init() {
   bindChrome();
   bindKeyboard();
   motion.menu(document.getElementById('animation-menu'), [
-    { id: 'copy', label: 'Copied item', title: 'Copying an item presses its tile and runs a line along it, instead of a "Copied" message' },
+    { id: 'copy', label: 'Copied item', title: 'Copying an item presses its tile and marks it, instead of a "Copied" message' },
     { id: 'arrive', label: 'New item', title: 'A new item inks in while the others make room for it' },
   ], 'settings-action');
   setActiveDisplayer(state.settings.activeDisplayer);
