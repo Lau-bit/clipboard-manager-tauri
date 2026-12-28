@@ -8,7 +8,7 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "tauri": "tauri",
-    "check": "node --check src/api.js && node --check src/animations.js && node --check src/copy-effects.js && node --check src/tile-motion.js && node --check src/abc-test.js && node --check src/copy-abc.js && node --check src/renderer.js"
+    "check": "node --check src/api.js && node --check src/animations.js && node --check src/copy-effect.js && node --check src/tile-motion.js && node --check src/renderer.js"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

@@ -176,6 +176,7 @@ const state = {
   displayers: [],
   pollTimer: null,
   clipboardUnlisten: null,
+  onClipboard: null, // fingerprint of the item last put on the clipboard, here or elsewhere
   drainInFlight: false,
   drainStartedAt: 0,
   saveWindowTimer: null,
@@ -956,6 +957,7 @@ function endPan(displayer) {
 
 function addHistoryItem(item, { animate = true } = {}) {
   if (!item?.fingerprint) return;
+  state.onClipboard = item.fingerprint;
   // The same content copied again while it is already the newest AND selected changes
   // nothing. If something else is selected, fall through: a fresh copy has to come back to
   // the front of the displayers exactly like a new one would. Trade-off: a tool that
@@ -1251,8 +1253,11 @@ function selectItem(item) {
 
 async function copyAndRaise(item) {
   if (!item) return;
+  let already;
   try {
-    await window.clipboardAPI.copyItem(item);
+    const untouched = await window.clipboardAPI.copyItem(item);
+    already = untouched && state.onClipboard === item.fingerprint;
+    state.onClipboard = item.fingerprint;
   } catch (error) {
     console.error(error);
     showToast('Could not copy');
@@ -1267,7 +1272,7 @@ async function copyAndRaise(item) {
   state.selectedItemSnapshot = item;
   renderAnchors();
   // The tile itself says it was copied; in words only when it cannot.
-  if (!tileMotion.copied(item.id, renderHistoryFromTop)) showToast('Copied');
+  if (!tileMotion.copied(item.id, renderHistoryFromTop, already)) showToast('Copied');
 }
 
 // Double-click: images open in their own floating viewer window; text still copies.
@@ -1408,6 +1413,7 @@ async function copyDisplayed(displayer = activeDisplayer()) {
   }
   try {
     await window.clipboardAPI.copyItem(displayer.item);
+    state.onClipboard = displayer.item.fingerprint;
   } catch (error) {
     console.error(error);
     showToast('Could not copy');
@@ -2641,7 +2647,7 @@ async function init() {
   bindChrome();
   bindKeyboard();
   motion.menu(document.getElementById('animation-menu'), [
-    { id: 'copy', label: 'Copied item', title: 'Copying an item presses its tile and marks it, instead of a "Copied" message' },
+    { id: 'copy', label: 'Copied item', title: 'Copying an item raises its tile and marks it, instead of a "Copied" message. One that is on the clipboard already is only marked' },
     { id: 'arrive', label: 'New item', title: 'A new item inks in while the others make room for it' },
   ], 'settings-action');
   setActiveDisplayer(state.settings.activeDisplayer);

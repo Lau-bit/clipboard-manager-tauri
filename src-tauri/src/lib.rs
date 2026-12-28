@@ -481,6 +481,9 @@ struct AppState {
     pending_items: Mutex<VecDeque<ClipboardItem>>,
     ignored_sequences: Mutex<VecDeque<u32>>,
     own_clipboard_write_active: AtomicBool,
+    /// The clipboard's sequence number when it last held an item the main window knows of, 0
+    /// when it holds something else. While it still matches, that item is still on it.
+    known_sequence: AtomicU32,
     window_shown: AtomicBool,
     image_window_counter: AtomicUsize,
     /// Colour of the windows' 1px outline; `None` leaves it to Windows. Image windows opened
@@ -508,6 +511,7 @@ impl Default for AppState {
             pending_items: Mutex::new(VecDeque::new()),
             ignored_sequences: Mutex::new(VecDeque::new()),
             own_clipboard_write_active: AtomicBool::new(false),
+            known_sequence: AtomicU32::new(0),
             window_shown: AtomicBool::new(false),
             image_window_counter: AtomicUsize::new(0),
             window_border: Mutex::new(None),
@@ -1469,6 +1473,8 @@ fn process_raw_clipboard_items(app: AppHandle, receiver: Receiver<CapturedItem>)
         if let Some(mut item) = raw_to_clipboard_item(&app, raw) {
             item.source_app = source_app;
             push_pending_item(&app, item);
+        } else {
+            app.state::<AppState>().known_sequence.store(0, Ordering::SeqCst);
         }
     }
 }
@@ -1511,6 +1517,10 @@ fn capture_clipboard_revision(
     for attempt in 0..CLIPBOARD_READ_ATTEMPTS {
         match read_clipboard_raw(app, sequence) {
             ClipboardRead::Item(item) => {
+                // Read again: a program that renders its data on request moves it on.
+                state
+                    .known_sequence
+                    .store(clipboard_sequence(), Ordering::SeqCst);
                 let source = if *last_sequence == 0 {
                     moment.owner_only()
                 } else if let RawClipboardItem::Image { width, height, .. } = *item {
@@ -2345,14 +2355,19 @@ fn prune_hidden_history(app: &AppHandle) {
     }
 }
 
+/// Returns whether the clipboard still held the last item the main window knows of, untouched
+/// by any other program, just before this copy.
 #[tauri::command]
 fn copy_item_to_clipboard(
     app: AppHandle,
+    window: WebviewWindow,
     kind: String,
     text: Option<String>,
     file_path: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let state = app.state::<AppState>();
+    let before = clipboard_sequence();
+    let untouched = before != 0 && before == state.known_sequence.load(Ordering::SeqCst);
     state
         .own_clipboard_write_active
         .store(true, Ordering::SeqCst);
@@ -2379,11 +2394,14 @@ fn copy_item_to_clipboard(
     // ignored — which would make it re-capture the item we just copied.
     if result.is_ok() {
         remember_own_clipboard_sequence(&app);
+        // The main window is not told what an image window copies.
+        let known = if window.label() == "main" { clipboard_sequence() } else { 0 };
+        state.known_sequence.store(known, Ordering::SeqCst);
     }
     state
         .own_clipboard_write_active
         .store(false, Ordering::SeqCst);
-    result
+    result.map(|()| untouched)
 }
 
 #[tauri::command]

@@ -1,8 +1,10 @@
-// Motion in the history grid (⚙ → Animations): copying an item presses its tile
-// and marks it (copy-effects.js), and a new item inks in while the others make room.
+// Motion in the history grid (⚙ → Animations): copying an item raises its tile
+// and marks it (copy-effect.js), and a new item inks in while the others make room.
 // The feel and the switches are animations.js's. Everything is element.animate(),
 // so nothing is left behind and the resting look is styles.css's alone.
 'use strict';
+
+localStorage.removeItem('abc:copy-3'); // the finished ABC test's choice; this line can go in 2027
 
 const tileMotion = (() => {
   const SLIDE_MS = 220;
@@ -79,39 +81,23 @@ const tileMotion = (() => {
     dry(overlay(tile, { border: `1px solid ${motion.ink()}` }), 0);
   }
 
-  // The user copied an item. False when there was no tile to show it on, and the
-  // caller says it in words instead.
-  function copied(id, render) {
+  // The user copied an item, which may have been on the clipboard `already`. False when
+  // there was no tile to show it on, and the caller says it in words instead.
+  function copied(id, render, already) {
     if (!motion.isOn('copy') || !seen(grid())) { render(); return false; }
     clearMarks();
     slide(render);
     const tile = tileOf(id);
     if (!seen(tile)) return false;
-    mark(tile);
+    const box = overlay(tile);
+    dry(box, motion.PRESS_MS / 2);
+    moves = copyEffect(tile, box, already);
     return true;
-  }
-
-  function mark(tile) {
-    moves = copyEffects.play(tile, () => {
-      const box = overlay(tile);
-      dry(box, motion.PRESS_MS / 2);
-      return box;
-    });
-  }
-
-  // The chosen effect on the newest item, with nothing copied (copy-abc.js).
-  function preview() {
-    const tile = grid().firstElementChild;
-    if (!seen(tile)) return;
-    clearMarks();
-    grid().scrollTop = 0;
-    resting.set(tile, tile.getBoundingClientRect());
-    mark(tile);
   }
 
   // The marks do not scroll with the tiles, so they go when the user scrolls.
   document.addEventListener('wheel', clearMarks, { passive: true });
 
   // What is on the clipboard already when the app opens is not news.
-  return { arrive, copied, preview, dry, start: () => { live = true; } };
+  return { arrive, copied, start: () => { live = true; } };
 })();
