@@ -14,6 +14,17 @@ A compact dark Tauri clipboard manager for Windows-focused desktop workflows. It
 - Lets each attention anchor use a title, emoji, image, abstract generated shape pattern, or any combination.
 - Persists settings, window state, image pool selections, anchor configuration, and generated anchor patterns across sessions.
 - Supports mirrored UI layout and optional startup top-bar hiding for compact desktop placement.
+- Opens at its default position, or in the middle of the primary monitor, when the monitor it was last on is gone.
+
+## Settings Files
+
+In `%APPDATA%\app.clipboard-manager-tauri`:
+
+- `settings.json` - the settings.
+- `settings.backup.json` - the same, written after every save. A damaged or missing `settings.json` is restored from it at once, and the app says so. A single unusable value is put back on its own.
+- `settings.damaged.json` - the last file that could not be used, as it was found.
+
+To start over with the defaults, close the app and delete both `settings.json` and `settings.backup.json`.
 
 ## Attention Anchors
 
@@ -70,7 +81,8 @@ npm run build
 - `src/api.js` - small Tauri bridge wrapper.
 - `src/renderer.js` - main clipboard manager UI and state logic.
 - `src/image-view.js` - floating image viewer UI logic.
-- `src-tauri/src/lib.rs` - Tauri backend, clipboard watcher, settings persistence, image cache, and window behavior.
+- `src-tauri/src/lib.rs` - Tauri backend, clipboard watcher, image cache, and window behavior.
+- `src-tauri/src/settings_file.rs` - reading, writing and repairing the settings files.
 - `src-tauri/capabilities/` - Tauri permissions.
 - `src-tauri/icons/` - application icons.
 

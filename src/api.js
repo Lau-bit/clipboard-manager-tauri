@@ -30,6 +30,8 @@ window.clipboardAPI = {
   },
   loadSettings: () => invoke('load_settings'),
   saveSettings: settings => invoke('save_settings', { settings }),
+  takeSettingsNotice: () => invoke('take_settings_notice'),
+  onSettingsNotice: handler => bridge()?.event?.listen('settings-notice', handler),
   // Two records, two calls: `saveWindowState` writes only "where I left it"; the explicit
   // stamp below is the only thing that may move the window's home (`windowDefault`).
   saveWindowState: () => invoke('save_window_state'),
@@ -43,6 +45,8 @@ window.clipboardAPI = {
     return listen('clipboard-items-ready', handler);
   },
   clearHistory: () => invoke('clear_history'),
+  // The cached files on show here, so the backend's cache trim leaves them alone.
+  setShownFiles: paths => invoke('set_shown_files', { paths }),
   loadHiddenHistory: () => invoke('load_hidden_history'),
   saveHiddenHistory: items => invoke('save_hidden_history', { items }),
   copyItem: item => invoke('copy_item_to_clipboard', {

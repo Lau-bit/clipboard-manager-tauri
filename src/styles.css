@@ -1492,8 +1492,12 @@ body.anchor-dragging {
   bottom: 16px;
   z-index: 120;
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
   padding: 6px 12px;
   border-radius: 5px;
+  text-align: center;
   background: color-mix(in srgb, var(--s-panel, rgb(26, 26, 26)) 92%, transparent);
   color: var(--s-text, #eeeeee);
   opacity: 0;

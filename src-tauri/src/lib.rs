@@ -1,5 +1,6 @@
 mod shared_style;
 mod originals;
+mod settings_file;
 mod source_app;
 mod view_log;
 
@@ -12,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     cell::Cell,
-    collections::{hash_map::DefaultHasher, HashMap, VecDeque},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
     fs::{self, File},
     hash::{Hash, Hasher},
-    io::BufReader,
+    io::{self, BufReader},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -68,14 +69,18 @@ const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "ico"]
 const TEXT_EDITOR_TEMP_DIR: &str = "clipboard-manager-text";
 
 /// Clipboard text longer than this is truncated at capture. Without a cap, one enormous copy
-/// (a log file, a database dump) is held in the pending queue, cloned into the fingerprint,
-/// and shipped whole over IPC — for content the grid only ever shows the first line of.
-const MAX_TEXT_BYTES: usize = 256 * 1024;
+/// (a database dump) is held in the pending queue and shipped whole over IPC. High enough for a
+/// long log, because what is cut here is also missing when the item is copied back; at 256 KB,
+/// the cap until 2026-12-30, that was a quarter of a 1 MB log.
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Ceilings for decoding an image that arrived from outside the app. A clipboard manager
 /// decodes whatever the user happens to copy without anyone clicking anything, so a small
 /// file declaring enormous dimensions is a decompression bomb aimed at a passive reader.
-const MAX_DECODE_EDGE: u32 = 16_384;
+///
+/// The allocation is the guard. The edge only has to be sane: long screenshots pass 16,384 px,
+/// and a file taller than this was silently left out of the history.
+const MAX_DECODE_EDGE: u32 = 32_768;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
 
 /// A file offered to the shared pool larger than this is refused before it is decoded.
@@ -181,7 +186,7 @@ const SNAP_EDGE_TOLERANCE: i32 = 4;
 const SNAP_SPAN_PERCENT: i32 = 45;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct DisplayerSettings {
     mode: String,
     default_image_path: Option<String>,
@@ -310,7 +315,7 @@ fn default_history_columns() -> u32 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct Settings {
     mirror_ui: bool,
     topbar_visible: bool,
@@ -503,6 +508,13 @@ struct AppState {
     first_copied: Mutex<HashMap<String, SystemTime>>,
     /// Cached copy -> that first time, for the copies that are repeats.
     repeat_copies: Mutex<HashMap<PathBuf, SystemTime>>,
+    /// Cached files the main window has on show, as it last reported them. Never trimmed.
+    shown_files: Mutex<HashSet<PathBuf>>,
+    /// What to tell the user about the settings file, until the main window collects it.
+    settings_notice: Mutex<Option<String>>,
+    /// The window opened somewhere else because no monitor shows its saved place. That is not
+    /// where the user put it, so it is not recorded until they move the window themselves.
+    stand_in_place: AtomicBool,
 }
 
 impl Default for AppState {
@@ -520,6 +532,9 @@ impl Default for AppState {
             image_sources: Mutex::new(HashMap::new()),
             first_copied: Mutex::new(HashMap::new()),
             repeat_copies: Mutex::new(HashMap::new()),
+            shown_files: Mutex::new(HashSet::new()),
+            settings_notice: Mutex::new(None),
+            stand_in_place: AtomicBool::new(false),
         }
     }
 }
@@ -632,24 +647,24 @@ fn hidden_history_path(app: &AppHandle) -> Result<PathBuf, String> {
         .join(HIDDEN_HISTORY_FILE))
 }
 
-fn load_settings_inner(app: &AppHandle) -> Settings {
-    settings_path(app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|data| serde_json::from_str::<Settings>(&data).ok())
-        .map(normalize_settings)
-        .unwrap_or_else(Settings::default)
+/// The settings on disk, repaired if need be. An error means the file is there and cannot be read
+/// right now: whoever wants to write must not go on from the defaults then.
+fn read_settings(app: &AppHandle) -> Result<Settings, String> {
+    settings_file::load(&settings_path(app)?).map(|loaded| settings_of(app, loaded))
 }
 
-fn save_settings_inner(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let path = settings_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create settings directory: {error}"))?;
+fn update_settings(app: &AppHandle, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    settings_file::update(&settings_path(app)?, change).map(|loaded| settings_of(app, loaded))
+}
+
+fn settings_of(app: &AppHandle, loaded: settings_file::Loaded) -> Settings {
+    if let Some(notice) = loaded.notice {
+        if let Ok(mut waiting) = app.state::<AppState>().settings_notice.lock() {
+            *waiting = Some(notice);
+        }
+        let _ = app.emit("settings-notice", ());
     }
-    let data = serde_json::to_string_pretty(&normalize_settings(settings.clone()))
-        .map_err(|error| format!("Failed to serialize settings: {error}"))?;
-    fs::write(path, data).map_err(|error| format!("Failed to save settings: {error}"))
+    loaded.settings
 }
 
 fn cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -732,6 +747,18 @@ fn save_thumbnail_from_file(
     Ok(Some(path.to_string_lossy().to_string()))
 }
 
+/// Copy what is in a file, not the file. `fs::copy` brings the source's date along, and the cache
+/// trim then took a photo from 2017 for the oldest file there and deleted it on arrival; it also
+/// brings a read-only flag along, which keeps a file from being deleted at all.
+fn copy_contents(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let copied = io::copy(&mut source, &mut File::create(to)?);
+    if copied.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    copied.map(|_| ())
+}
+
 fn default_images_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
@@ -745,27 +772,91 @@ fn text_editor_temp_dir() -> PathBuf {
     std::env::temp_dir().join(TEXT_EDITOR_TEMP_DIR)
 }
 
+/// The name says what was written into the file, so one that no longer matches its contents has
+/// been edited and saved by the user since.
+fn text_copy_name(text: &str) -> String {
+    format!("clip-{:016x}.txt", hash_value(&text))
+}
+
+/// Write a text item where an editor can open it. A copy that is there already is left alone: it
+/// is the same text, or the user's edited version of it.
+fn write_text_copy(dir: &Path, text: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(text_copy_name(text));
+    if !path.exists() {
+        fs::write(&path, text.as_bytes())?;
+    }
+    Ok(path)
+}
+
+/// Delete the text copies that are still as this app wrote them. An edited one is the user's work.
+fn remove_text_copies(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = fs::read_to_string(entry.path())
+            .is_ok_and(|text| *entry.file_name() == *text_copy_name(&text));
+        if ours {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    // Refused by Windows while something is left in it.
+    let _ = fs::remove_dir(dir);
+}
+
 /// Wipe every transient spill of clipboard content: the decoded image cache, and the plaintext
 /// `.txt` files `open_text_in_editor` leaves in the temp directory.
 ///
 /// The temp files belong here — not only in `clear_history` — because they are exactly as
 /// transient as the image cache and were the one copy nothing ever removed. Both call sites
-/// reach this function, so both now clear both.
+/// reach this function, so both now clear both. Only a copy the user has edited stays.
 fn clean_history_cache(app: &AppHandle) {
     if let Ok(dir) = cache_dir(app) {
         if dir.exists() {
             let _ = fs::remove_dir_all(dir);
         }
     }
-    let temp = text_editor_temp_dir();
-    if temp.exists() {
-        let _ = fs::remove_dir_all(temp);
+    remove_text_copies(&text_editor_temp_dir());
+}
+
+/// Every cached file something still needs: what the main window has on show, what it has not
+/// collected yet, and what the floating image windows show (they copy from it).
+fn files_in_use(state: &AppState) -> HashSet<PathBuf> {
+    let mut used = state.shown_files.lock().map(|files| files.clone()).unwrap_or_default();
+    if let Ok(pending) = state.pending_items.lock() {
+        used.extend(
+            pending
+                .iter()
+                .flat_map(|item| [&item.file_path, &item.thumbnail_path])
+                .flatten()
+                .map(PathBuf::from),
+        );
     }
+    if let Ok(paths) = state.image_paths.lock() {
+        used.extend(paths.values().map(PathBuf::from));
+    }
+    used
+}
+
+/// All but the newest `limit` files, except the ones in use. Age alone does not say what is still
+/// on show: one picture announced over and over fills the cache with copies of itself, and used to
+/// push out the files of every other item in the grid.
+fn files_to_trim(
+    mut files: Vec<(SystemTime, PathBuf)>,
+    limit: usize,
+    in_use: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files
+        .into_iter()
+        .skip(limit)
+        .map(|(_, path)| path)
+        .filter(|path| !in_use.contains(path))
+        .collect()
 }
 
 /// Keep the clipboard cache bounded while the app runs: delete all but the newest
-/// `HISTORY_CACHE_FILE_LIMIT` files. Called on every capture so a long-lived session never
-/// accumulates an unbounded set of cached images (and the asset URLs the webview caches for them).
+/// `HISTORY_CACHE_FILE_LIMIT` files and the ones in use. Called on every capture so a long-lived
+/// session never accumulates an unbounded set of cached images (and the asset URLs the webview
+/// caches for them).
 fn trim_history_cache(app: &AppHandle) {
     let Ok(dir) = cache_dir(app) else {
         return;
@@ -773,7 +864,7 @@ fn trim_history_cache(app: &AppHandle) {
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
+    let files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
@@ -787,15 +878,14 @@ fn trim_history_cache(app: &AppHandle) {
     if files.len() <= HISTORY_CACHE_FILE_LIMIT {
         return;
     }
-    // Newest first, then drop everything past the keep window.
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in files.into_iter().skip(HISTORY_CACHE_FILE_LIMIT) {
+    let state = app.state::<AppState>();
+    for path in files_to_trim(files, HISTORY_CACHE_FILE_LIMIT, &files_in_use(&state)) {
         let _ = fs::remove_file(path);
     }
-    if let Ok(mut sources) = app.state::<AppState>().image_sources.lock() {
+    if let Ok(mut sources) = state.image_sources.lock() {
         sources.retain(|copy, _| copy.is_file());
     };
-    if let Ok(mut repeats) = app.state::<AppState>().repeat_copies.lock() {
+    if let Ok(mut repeats) = state.repeat_copies.lock() {
         repeats.retain(|copy, _| copy.is_file());
     };
 }
@@ -978,7 +1068,7 @@ fn image_item_from_file(
         .unwrap_or("png")
         .to_lowercase();
     let cached_path = dir.join(format!("clip-file-{sequence}-{created_at}.{extension}"));
-    fs::copy(&file_path, &cached_path)
+    copy_contents(&file_path, &cached_path)
         .map_err(|error| format!("Failed to cache clipboard image file: {error}"))?;
     if let Ok(mut sources) = app.state::<AppState>().image_sources.lock() {
         sources.insert(cached_path.clone(), file_path.clone());
@@ -1293,16 +1383,18 @@ fn decode_dib(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// browsers and screenshot tools publish for an image carrying an alpha channel, and arboard's
 /// error for it is indistinguishable from "no image here", so such copies were silently
 /// dropped instead of entering the history.
+///
+/// `Err` means the bitmap is there and could not be had, so it is worth another try.
 #[cfg(windows)]
-fn read_clipboard_dib() -> Option<(u32, u32, Vec<u8>)> {
-    let _session = ClipboardSession::open()?;
+fn read_clipboard_dib() -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
+    let _session = ClipboardSession::open().ok_or(())?;
     for format in [CF_DIBV5, CF_DIB] {
         if unsafe { IsClipboardFormatAvailable(format) } == 0 {
             continue;
         }
         let handle = unsafe { GetClipboardData(format) };
         if handle.is_null() {
-            continue;
+            return Err(());
         }
         let size = unsafe { GlobalSize(handle) };
         if size < 40 {
@@ -1315,15 +1407,28 @@ fn read_clipboard_dib() -> Option<(u32, u32, Vec<u8>)> {
         let decoded = decode_dib(unsafe { std::slice::from_raw_parts(pointer, size) });
         unsafe { GlobalUnlock(handle) };
         if decoded.is_some() {
-            return decoded;
+            return Ok(decoded);
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(not(windows))]
-fn read_clipboard_dib() -> Option<(u32, u32, Vec<u8>)> {
-    None
+fn read_clipboard_dib() -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
+    Ok(None)
+}
+
+/// Whether the clipboard says it holds text. Needs no access to it, so it answers even while
+/// another program has it open.
+#[cfg(windows)]
+fn clipboard_offers_text() -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+}
+
+#[cfg(not(windows))]
+fn clipboard_offers_text() -> bool {
+    false
 }
 
 fn read_clipboard_raw(app: &AppHandle, sequence: u32) -> ClipboardRead {
@@ -1361,8 +1466,8 @@ fn read_clipboard_raw(app: &AppHandle, sequence: u32) -> ClipboardRead {
         Err(arboard::Error::ClipboardOccupied) => occupied = true,
         // A bitmap IS there and arboard could not turn it into an image. Decode it ourselves
         // rather than losing the copy.
-        Err(_) => {
-            if let Some((width, height, bytes)) = read_clipboard_dib() {
+        Err(_) => match read_clipboard_dib() {
+            Ok(Some((width, height, bytes))) => {
                 return ClipboardRead::Item(Box::new(RawClipboardItem::Image {
                     sequence,
                     created_at,
@@ -1371,7 +1476,9 @@ fn read_clipboard_raw(app: &AppHandle, sequence: u32) -> ClipboardRead {
                     bytes,
                 }));
             }
-        }
+            Ok(None) => {}
+            Err(()) => occupied = true,
+        },
     }
 
     match clipboard.get().file_list() {
@@ -1399,7 +1506,10 @@ fn read_clipboard_raw(app: &AppHandle, sequence: u32) -> ClipboardRead {
             }
         }
         Err(arboard::Error::ClipboardOccupied) => occupied = true,
-        Err(_) => {}
+        // arboard says "no text" for text it failed to get, too. Opening the clipboard without a
+        // window, as it does, keeps nobody else out: another program that does the same can close
+        // it in the middle of this read.
+        Err(_) => occupied |= clipboard_offers_text(),
     }
 
     if occupied {
@@ -1442,14 +1552,20 @@ fn push_pending_item(app: &AppHandle, item: ClipboardItem) {
     });
 }
 
-fn remember_own_clipboard_sequence(app: &AppHandle) {
-    let sequence = clipboard_sequence();
-    if sequence == 0 {
-        return;
-    }
-    let state = app.state::<AppState>();
+/// Clipboard sequence numbers that stand for our own copy: as it was written, and as it was read
+/// back (the same, unless reading moved it on).
+struct OwnCopy {
+    written: u32,
+    checked: u32,
+}
+
+fn remember_own_copy(state: &AppState, copy: &OwnCopy) {
     if let Ok(mut ignored) = state.ignored_sequences.lock() {
-        ignored.push_back(sequence);
+        for sequence in [copy.written, copy.checked] {
+            if sequence != 0 && !ignored.contains(&sequence) {
+                ignored.push_back(sequence);
+            }
+        }
         while ignored.len() > 16 {
             ignored.pop_front();
         }
@@ -1491,36 +1607,45 @@ fn start_clipboard_watcher(app: AppHandle) {
 /// read failures (another process can still hold the clipboard open right after it changed).
 /// `last_sequence` is updated so the same revision is never captured twice.
 ///
-/// Returns `false` when the revision is still unread because the clipboard stayed locked. The
-/// caller must then arrange to come back to it — `last_sequence` is deliberately left alone in
-/// that case, so nothing marks the revision as dealt with.
+/// Returns the revision when it is still unread, because the clipboard stayed locked or this app
+/// is busy writing to it. The caller must then arrange to come back to it — `last_sequence` is
+/// deliberately left alone in that case, so nothing marks the revision as dealt with.
 fn capture_clipboard_revision(
     app: &AppHandle,
     sender: &mpsc::Sender<CapturedItem>,
     last_sequence: &mut u32,
-) -> bool {
+) -> Option<u32> {
     let sequence = clipboard_sequence();
     if sequence == 0 || sequence == *last_sequence {
-        return true;
+        return None;
     }
 
     let state = app.state::<AppState>();
-    if state.own_clipboard_write_active.load(Ordering::SeqCst)
-        || take_ignored_clipboard_sequence(app, sequence)
-    {
+    // Most likely our own copy, but another program's can land in the same moment, and writing
+    // off whatever arrives meanwhile lost that one. Once the write is over its number is known.
+    if state.own_clipboard_write_active.load(Ordering::SeqCst) {
+        return Some(sequence);
+    }
+    if take_ignored_clipboard_sequence(app, sequence) {
         *last_sequence = sequence;
-        return true;
+        return None;
     }
 
     // Before the read, which can take a while for a large picture.
     let moment = source_app::Moment::now();
-    for attempt in 0..CLIPBOARD_READ_ATTEMPTS {
-        match read_clipboard_raw(app, sequence) {
-            ClipboardRead::Item(item) => {
-                // Read again: a program that renders its data on request moves it on.
-                state
-                    .known_sequence
-                    .store(clipboard_sequence(), Ordering::SeqCst);
+    for attempt in 1..=CLIPBOARD_READ_ATTEMPTS {
+        let last_attempt = attempt == CLIPBOARD_READ_ATTEMPTS;
+        let revision = clipboard_sequence();
+        let read = read_clipboard_raw(app, revision);
+        // Moved on by a program that renders its data on request (once: the next attempt finds it
+        // rendered) or by a new copy. The "do not record" mark was looked for before the read, so
+        // after a new copy it says nothing about what was read: that is how a password copied
+        // right after something else got into the history.
+        let now = clipboard_sequence();
+        let settled = now == revision || (last_attempt && clipboard_marked_private() == Some(false));
+        match read {
+            ClipboardRead::Item(item) if settled => {
+                state.known_sequence.store(now, Ordering::SeqCst);
                 let source = if *last_sequence == 0 {
                     moment.owner_only()
                 } else if let RawClipboardItem::Image { width, height, .. } = *item {
@@ -1529,21 +1654,18 @@ fn capture_clipboard_revision(
                     moment.source(None)
                 };
                 let _ = sender.send((*item, source));
-                *last_sequence = sequence;
-                return true;
+                *last_sequence = revision;
+                return None;
             }
-            ClipboardRead::Nothing => {
-                *last_sequence = sequence;
-                return true;
+            ClipboardRead::Nothing if settled => {
+                *last_sequence = revision;
+                return None;
             }
-            ClipboardRead::Unreadable => {
-                if attempt + 1 < CLIPBOARD_READ_ATTEMPTS {
-                    thread::sleep(CLIPBOARD_READ_RETRY_DELAY);
-                }
-            }
+            _ if last_attempt => return Some(revision),
+            _ => thread::sleep(CLIPBOARD_READ_RETRY_DELAY),
         }
     }
-    false
+    Some(sequence)
 }
 
 #[cfg(windows)]
@@ -1559,7 +1681,8 @@ struct ClipboardListenerContext {
     app: AppHandle,
     sender: mpsc::Sender<CapturedItem>,
     last_sequence: Cell<u32>,
-    /// How many times in a row we have rescheduled a read of the same unread revision.
+    /// The revision a read is outstanding for, and how many times in a row it was rescheduled.
+    unread_sequence: Cell<u32>,
     recheck_rounds: Cell<u32>,
 }
 
@@ -1575,19 +1698,23 @@ fn capture_or_reschedule(hwnd: HWND, context: &ClipboardListenerContext) {
     // deliberately leaves the sequence alone when a revision is still unread, and storing
     // whatever it left preserves exactly that.
     let mut last_sequence = context.last_sequence.get();
-    let settled = capture_clipboard_revision(&context.app, &context.sender, &mut last_sequence);
+    let unread = capture_clipboard_revision(&context.app, &context.sender, &mut last_sequence);
     context.last_sequence.set(last_sequence);
 
-    if settled {
+    let Some(unread) = unread else {
         context.recheck_rounds.set(0);
         unsafe { KillTimer(hwnd, CLIPBOARD_RECHECK_TIMER_ID) };
         return;
+    };
+    if context.unread_sequence.replace(unread) != unread {
+        context.recheck_rounds.set(0);
     }
     if context.recheck_rounds.get() >= CLIPBOARD_RECHECK_MAX_ROUNDS {
         // Whoever holds the clipboard is not letting go. Stop retrying so the listener
-        // thread is free for the next real change.
+        // thread is free for the next real change. Only this revision is given up: the current
+        // one may already be newer, with its notification still on the way.
         context.recheck_rounds.set(0);
-        context.last_sequence.set(clipboard_sequence());
+        context.last_sequence.set(unread);
         unsafe { KillTimer(hwnd, CLIPBOARD_RECHECK_TIMER_ID) };
         return;
     }
@@ -1643,6 +1770,7 @@ fn clipboard_watch_loop(app: AppHandle, sender: mpsc::Sender<CapturedItem>) {
             app,
             sender,
             last_sequence: Cell::new(0),
+            unread_sequence: Cell::new(0),
             recheck_rounds: Cell::new(0),
         });
         let context = Box::into_raw(context);
@@ -1712,33 +1840,53 @@ fn clipboard_retry_delay() {
     thread::sleep(CLIPBOARD_COPY_RETRY_DELAY);
 }
 
-fn copy_text_to_clipboard(text: String) -> Result<(), String> {
-    let mut last_error = None;
-
+/// Put something on the clipboard and read it back, again if it did not take.
+fn copy_and_check(
+    mut write: impl FnMut(&mut Clipboard) -> Result<(), String>,
+    mut is_there: impl FnMut() -> Result<bool, String>,
+) -> Result<OwnCopy, String> {
+    let mut last_error = String::new();
     for _ in 0..CLIPBOARD_COPY_ATTEMPTS {
-        match Clipboard::new() {
-            Ok(mut clipboard) => match clipboard.set_text(text.clone()) {
-                Ok(()) => {
-                    clipboard_retry_delay();
-                    match Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-                        Ok(current) if current == text => return Ok(()),
-                        Ok(_) => {
-                            last_error =
-                                Some("Clipboard did not contain the copied text.".to_string());
-                        }
-                        Err(error) => {
-                            last_error = Some(format!("Failed to verify copied text: {error}"))
-                        }
-                    }
+        let result = Clipboard::new()
+            .map_err(|error| format!("Failed to access clipboard: {error}"))
+            .and_then(|mut clipboard| write(&mut clipboard));
+        match result {
+            Ok(()) => {
+                let written = clipboard_sequence();
+                clipboard_retry_delay();
+                let there = is_there();
+                let checked = clipboard_sequence();
+                if there == Ok(true) {
+                    return Ok(OwnCopy { written, checked });
                 }
-                Err(error) => last_error = Some(format!("Failed to copy text: {error}")),
-            },
-            Err(error) => last_error = Some(format!("Failed to access clipboard: {error}")),
+                // It did take, and somebody copied something else since. Writing again would put
+                // the older item over theirs.
+                if checked != written {
+                    return Ok(OwnCopy { written, checked: written });
+                }
+                last_error = there
+                    .err()
+                    .unwrap_or_else(|| "Clipboard did not contain the copied item.".to_string());
+            }
+            Err(error) => last_error = error,
         }
         clipboard_retry_delay();
     }
+    Err(last_error)
+}
 
-    Err(last_error.unwrap_or_else(|| "Failed to copy text.".to_string()))
+fn copy_text_to_clipboard(text: &str) -> Result<OwnCopy, String> {
+    copy_and_check(
+        |clipboard| {
+            clipboard.set_text(text).map_err(|error| format!("Failed to copy text: {error}"))
+        },
+        || {
+            Clipboard::new()
+                .and_then(|mut clipboard| clipboard.get_text())
+                .map(|current| current == text)
+                .map_err(|error| format!("Failed to verify copied text: {error}"))
+        },
+    )
 }
 
 fn copied_image_matches(width: usize, height: usize, bytes: &[u8]) -> Result<bool, String> {
@@ -1751,7 +1899,7 @@ fn copied_image_matches(width: usize, height: usize, bytes: &[u8]) -> Result<boo
     Ok(image.width == width && image.height == height && image.bytes.as_ref() == bytes)
 }
 
-fn copy_image_to_clipboard(file_path: &Path) -> Result<(), String> {
+fn copy_image_to_clipboard(file_path: &Path) -> Result<OwnCopy, String> {
     let image = ImageReader::open(file_path)
         .map_err(|error| format!("Failed to open image: {error}"))?
         .with_guessed_format()
@@ -1763,36 +1911,13 @@ fn copy_image_to_clipboard(file_path: &Path) -> Result<(), String> {
     let width = usize::try_from(image.width()).map_err(|_| "Image is too wide.".to_string())?;
     let height = usize::try_from(image.height()).map_err(|_| "Image is too tall.".to_string())?;
     let bytes = image.into_raw();
-    let mut last_error = None;
-
-    for _ in 0..CLIPBOARD_COPY_ATTEMPTS {
-        let data = ImageData {
-            width,
-            height,
-            bytes: Cow::Borrowed(bytes.as_slice()),
-        };
-
-        match Clipboard::new() {
-            Ok(mut clipboard) => match clipboard.set_image(data) {
-                Ok(()) => {
-                    clipboard_retry_delay();
-                    match copied_image_matches(width, height, &bytes) {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {
-                            last_error =
-                                Some("Clipboard did not contain the copied image.".to_string());
-                        }
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                Err(error) => last_error = Some(format!("Failed to copy image: {error}")),
-            },
-            Err(error) => last_error = Some(format!("Failed to access clipboard: {error}")),
-        }
-        clipboard_retry_delay();
-    }
-
-    Err(last_error.unwrap_or_else(|| "Failed to copy image.".to_string()))
+    copy_and_check(
+        |clipboard| {
+            let data = ImageData { width, height, bytes: Cow::Borrowed(bytes.as_slice()) };
+            clipboard.set_image(data).map_err(|error| format!("Failed to copy image: {error}"))
+        },
+        || copied_image_matches(width, height, &bytes),
+    )
 }
 
 fn current_logical_window_state(window: &WebviewWindow) -> Result<WindowState, String> {
@@ -2053,13 +2178,19 @@ fn set_window_bounds(
 }
 
 #[tauri::command]
-fn load_settings(app: AppHandle) -> Settings {
-    load_settings_inner(&app)
+fn load_settings(app: AppHandle) -> Result<Settings, String> {
+    read_settings(&app)
+}
+
+/// What happened to the settings file, told once. The main window asks when it has opened, and
+/// again on the "settings-notice" event.
+#[tauri::command]
+fn take_settings_notice(state: tauri::State<'_, AppState>) -> Option<String> {
+    state.settings_notice.lock().ok()?.take()
 }
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
-    let mut settings = normalize_settings(settings);
     // The home has exactly one writer (`save_default_window_state`). The frontend round-trips
     // the whole settings object on every toggle, so carry the stored value over whatever it
     // sent — otherwise a settings load that fell back to defaults would quietly null the home
@@ -2072,14 +2203,18 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String>
     // settings save — 33 call sites, plus the `beforeunload` save that lands just after the
     // close-time persist. Measured 2026-12-08: a window dragged to the secondary monitor
     // relaunched on the primary, where it had started.
-    let stored = load_settings_inner(&app);
-    settings.window_default = stored.window_default;
-    settings.window = stored.window;
-    // Toggled only from image windows (`toggle_image_windows_always_on_top`), so the main
-    // window's startup copy of it is just as stale as its `window`.
-    settings.image_windows_always_on_top = stored.image_windows_always_on_top;
-    save_settings_inner(&app, &settings)?;
-    Ok(settings)
+    //
+    // `image_windows_always_on_top` is toggled only from image windows
+    // (`toggle_image_windows_always_on_top`), so the main window's startup copy of it is just as
+    // stale as its `window`.
+    update_settings(&app, |stored| {
+        *stored = Settings {
+            window_default: stored.window_default,
+            window: stored.window,
+            image_windows_always_on_top: stored.image_windows_always_on_top,
+            ..settings
+        };
+    })
 }
 
 /// Measure the window's current logical shape and write it into `window` — and, only when
@@ -2096,21 +2231,26 @@ fn persist_window_state_inner(
     if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) {
         return Ok(None);
     }
+    let stand_in = &app.state::<AppState>().stand_in_place;
+    if also_default {
+        stand_in.store(false, Ordering::SeqCst);
+    } else if stand_in.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
     let mut state = current_logical_window_state(window)?;
     if state.width == 0 || state.height == 0 {
         return Ok(None);
     }
-    let mut settings = load_settings_inner(app);
-    if settings.expand_borderless_edges {
-        state = shrink_borderless_edges(&state);
-    }
-    let bounds = window_bounds_from_state(&state);
-    settings.window = Some(state);
-    if also_default {
-        settings.window_default = Some(state);
-    }
-    save_settings_inner(app, &settings)?;
-    Ok(Some(bounds))
+    update_settings(app, |settings| {
+        if settings.expand_borderless_edges {
+            state = shrink_borderless_edges(&state);
+        }
+        settings.window = Some(state);
+        if also_default {
+            settings.window_default = Some(state);
+        }
+    })?;
+    Ok(Some(window_bounds_from_state(&state)))
 }
 
 fn persist_window_state(
@@ -2176,6 +2316,7 @@ fn schedule_shape_save() {
         SHAPE_SAVE_WAITING.store(false, Ordering::SeqCst);
         on_main_thread(|app| {
             if let Some(w) = app.get_webview_window("main") {
+                app.state::<AppState>().stand_in_place.store(false, Ordering::SeqCst);
                 let _ = persist_window_state(app, &w);
             }
         });
@@ -2261,6 +2402,14 @@ fn drain_clipboard_items(state: tauri::State<'_, AppState>) -> Vec<ClipboardItem
     pending.drain(..).collect()
 }
 
+/// The main window's report of the cached files it has on show, after every change to the grid.
+#[tauri::command]
+fn set_shown_files(state: tauri::State<'_, AppState>, paths: Vec<PathBuf>) {
+    if let Ok(mut shown) = state.shown_files.lock() {
+        *shown = paths.into_iter().collect();
+    }
+}
+
 #[tauri::command]
 fn clear_history(app: AppHandle, state: tauri::State<'_, AppState>) {
     if let Ok(mut pending) = state.pending_items.lock() {
@@ -2275,13 +2424,10 @@ fn clear_history(app: AppHandle, state: tauri::State<'_, AppState>) {
 #[tauri::command]
 fn save_hidden_history(app: AppHandle, items: Vec<ClipboardItem>) -> Result<(), String> {
     let path = hidden_history_path(&app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create hidden history directory: {error}"))?;
-    }
     let data = serde_json::to_string_pretty(&items)
         .map_err(|error| format!("Failed to serialize hidden history: {error}"))?;
-    fs::write(path, data).map_err(|error| format!("Failed to save hidden history: {error}"))
+    settings_file::write_whole(&path, data.as_bytes())
+        .map_err(|error| format!("Failed to save hidden history: {error}"))
 }
 
 /// Whether a saved history entry is still worth restoring.
@@ -2351,7 +2497,7 @@ fn prune_hidden_history(app: &AppHandle) {
         return;
     }
     if let Ok(data) = serde_json::to_string_pretty(&kept) {
-        let _ = fs::write(&path, data);
+        let _ = settings_file::write_whole(&path, data.as_bytes());
     }
 }
 
@@ -2373,7 +2519,7 @@ fn copy_item_to_clipboard(
         .store(true, Ordering::SeqCst);
     let result = match kind.as_str() {
         "text" => match text {
-            Some(text) => copy_text_to_clipboard(text),
+            Some(text) => copy_text_to_clipboard(&text),
             None => Err("No text content was supplied.".to_string()),
         },
         "image" => match file_path {
@@ -2392,16 +2538,16 @@ fn copy_item_to_clipboard(
     // Record our own write's sequence number *before* clearing the in-progress flag, so the
     // listener can never observe a window where the flag is down but the sequence isn't yet
     // ignored — which would make it re-capture the item we just copied.
-    if result.is_ok() {
-        remember_own_clipboard_sequence(&app);
+    if let Ok(copy) = &result {
+        remember_own_copy(&state, copy);
         // The main window is not told what an image window copies.
-        let known = if window.label() == "main" { clipboard_sequence() } else { 0 };
+        let known = if window.label() == "main" { copy.checked } else { 0 };
         state.known_sequence.store(known, Ordering::SeqCst);
     }
     state
         .own_clipboard_write_active
         .store(false, Ordering::SeqCst);
-    result.map(|()| untouched)
+    result.map(|_| untouched)
 }
 
 #[tauri::command]
@@ -2492,7 +2638,8 @@ fn add_default_image(app: AppHandle, file_path: String) -> Result<String, String
         .unwrap_or("png")
         .to_lowercase();
     let dest = dir.join(format!("default-{}.{ext}", now_ms()));
-    fs::copy(&source, &dest).map_err(|error| format!("Failed to add default image: {error}"))?;
+    copy_contents(&source, &dest)
+        .map_err(|error| format!("Failed to add default image: {error}"))?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -2518,8 +2665,18 @@ fn paste_default_image(app: AppHandle) -> Result<Option<String>, String> {
     let mut clipboard =
         Clipboard::new().map_err(|error| format!("Failed to access clipboard: {error}"))?;
 
-    // A raw bitmap (e.g. a screenshot or a copied image region).
-    if let Ok(image) = clipboard.get_image() {
+    // A raw bitmap (e.g. a screenshot or a copied image region). Transparent ones from a browser
+    // are beyond arboard; see `read_clipboard_dib`.
+    let bitmap = match clipboard.get_image() {
+        Ok(image) => Some(image),
+        Err(arboard::Error::ContentNotAvailable) => None,
+        Err(_) => read_clipboard_dib().ok().flatten().map(|(width, height, bytes)| ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: Cow::Owned(bytes),
+        }),
+    };
+    if let Some(image) = bitmap {
         let (raw_width, raw_height) = (image.width, image.height);
         let width =
             u32::try_from(raw_width).map_err(|_| "Clipboard image is too wide.".to_string())?;
@@ -2551,7 +2708,7 @@ fn paste_default_image(app: AppHandle) -> Result<Option<String>, String> {
                 .unwrap_or("png")
                 .to_lowercase();
             let dest = dir.join(format!("default-{}.{ext}", now_ms()));
-            fs::copy(&source, &dest)
+            copy_contents(&source, &dest)
                 .map_err(|error| format!("Failed to add pasted image: {error}"))?;
             return Ok(Some(dest.to_string_lossy().to_string()));
         }
@@ -2581,10 +2738,10 @@ fn minimize_all_image_windows(app: AppHandle) -> Result<(), String> {
 /// open floating image window (labels `image-*`). Returns the new state.
 #[tauri::command]
 fn toggle_image_windows_always_on_top(app: AppHandle) -> Result<bool, String> {
-    let mut settings = load_settings_inner(&app);
-    settings.image_windows_always_on_top = !settings.image_windows_always_on_top;
-    save_settings_inner(&app, &settings)?;
-    let on_top = settings.image_windows_always_on_top;
+    let on_top = update_settings(&app, |settings| {
+        settings.image_windows_always_on_top = !settings.image_windows_always_on_top;
+    })?
+    .image_windows_always_on_top;
     for (label, window) in app.webview_windows() {
         if label.starts_with("image-") {
             let _ = window.set_always_on_top(on_top);
@@ -2595,7 +2752,7 @@ fn toggle_image_windows_always_on_top(app: AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 fn get_image_windows_always_on_top(app: AppHandle) -> bool {
-    load_settings_inner(&app).image_windows_always_on_top
+    read_settings(&app).unwrap_or_default().image_windows_always_on_top
 }
 
 #[tauri::command]
@@ -2682,6 +2839,63 @@ fn monitor_work_rect(monitor: &tauri::Monitor) -> FloatRect {
         w: f64::from(work.size.width) / scale,
         h: f64::from(work.size.height) / scale,
     }
+}
+
+/// Whether the user could see and grab a window opened at `bounds`. Every monitor is a work area
+/// in physical pixels and its scale: the stored numbers are logical, and mean a place on a
+/// monitor only at that monitor's scale.
+fn is_reachable(bounds: &WindowState, monitors: &[(FloatRect, f64)]) -> bool {
+    // The strip along the top is what a window is dragged by.
+    const STRIP: f64 = 40.0;
+    const ENOUGH_ACROSS: f64 = 80.0;
+    const ENOUGH_DOWN: f64 = 16.0;
+    monitors.iter().any(|(work, scale)| {
+        let (x, y) = (f64::from(bounds.x) * scale, f64::from(bounds.y) * scale);
+        let across = work.right().min(x + f64::from(bounds.width) * scale) - work.x.max(x);
+        let down = work.bottom().min(y + STRIP * scale) - work.y.max(y);
+        across >= ENOUGH_ACROSS * scale && down >= ENOUGH_DOWN * scale
+    })
+}
+
+/// Where the window opens: where it was left, else its home, else the middle of the primary
+/// monitor. The first is by far the usual one; the rest are for a monitor that has been
+/// unplugged since. The flag says the place is a stand-in.
+fn opening_place(
+    last_left: WindowState,
+    home: Option<WindowState>,
+    monitors: &[(FloatRect, f64)],
+    primary: Option<(FloatRect, f64)>,
+) -> (WindowState, bool) {
+    if monitors.is_empty() || is_reachable(&last_left, monitors) {
+        return (last_left, false);
+    }
+    if let Some(home) = home.filter(|home| is_reachable(home, monitors)) {
+        return (home, true);
+    }
+    let Some((work, scale)) = primary.or_else(|| monitors.first().copied()) else {
+        return (last_left, false);
+    };
+    let width = f64::from(last_left.width).min(work.w / scale);
+    let height = f64::from(last_left.height).min(work.h / scale);
+    let middle = WindowState {
+        x: (work.x / scale + (work.w / scale - width) / 2.0).round() as i32,
+        y: (work.y / scale + (work.h / scale - height) / 2.0).round() as i32,
+        width: width.round() as u32,
+        height: height.round() as u32,
+    };
+    (middle, true)
+}
+
+/// The monitor's work area in physical pixels, and its scale.
+fn monitor_physical(monitor: &tauri::Monitor) -> (FloatRect, f64) {
+    let work = monitor.work_area();
+    let area = FloatRect {
+        x: f64::from(work.position.x),
+        y: f64::from(work.position.y),
+        w: f64::from(work.size.width),
+        h: f64::from(work.size.height),
+    };
+    (area, monitor.scale_factor())
 }
 
 /// Where to put a `width`×`height` image window inside `work` without covering `owner`.
@@ -2855,7 +3069,7 @@ async fn open_image_window(
     // edges, even at "True size".
     const SCREEN_MARGIN: f64 = 96.0;
 
-    let settings = load_settings_inner(&app);
+    let settings = read_settings(&app).unwrap_or_default();
     let avail_w = (monitor_w - SCREEN_MARGIN).max(MIN_WIDTH);
     let avail_h = (monitor_h - SCREEN_MARGIN).max(MIN_HEIGHT);
     let nat_w = natural_w.max(1.0);
@@ -2957,6 +3171,8 @@ async fn open_image_window(
     .decorations(false)
     .resizable(true)
     .shadow(true)
+    // Shown once it is in place; it used to flash up on the primary monitor first.
+    .visible(false)
     .always_on_top(settings.image_windows_always_on_top)
     .background_color(Color(17, 17, 17, 255)) // Onyx +2, as in tauri.conf.json
     // Must match the main window's `additionalBrowserArgs` (see tauri.conf.json):
@@ -3139,15 +3355,7 @@ fn open_text_in_editor(text: String) -> Result<(), String> {
     if text.is_empty() {
         return Err("No text to open.".to_string());
     }
-    // Name the file by a hash of its content so re-opening the same item reuses one temp file
-    // instead of accumulating a new one on every double-click.
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    let hash = hasher.finish();
-    let dir = text_editor_temp_dir();
-    fs::create_dir_all(&dir).map_err(|error| format!("Failed to create temp dir: {error}"))?;
-    let path = dir.join(format!("clip-{hash:016x}.txt"));
-    fs::write(&path, text.as_bytes())
+    let path = write_text_copy(&text_editor_temp_dir(), &text)
         .map_err(|error| format!("Failed to write temp file: {error}"))?;
     open_path_in_default_app(&path)
 }
@@ -3252,18 +3460,21 @@ pub fn run() {
             start_clipboard_watcher(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 square_window_corners(&window);
-                let mut settings = load_settings_inner(app.handle());
+                if let Some(folder) = settings_path(app.handle()).ok().as_deref().and_then(Path::parent) {
+                    settings_file::sweep_drafts(folder);
+                }
                 // One-time migration to the two-record model. Before `windowDefault` existed,
                 // `window` carried both meanings, so on the first launch after this change it
                 // still holds the home the user last stamped — seed from it so that home is
                 // not lost. Only ever seeds an ABSENT key: an existing `windowDefault` belongs
                 // to the explicit stamp and is never overwritten here.
-                if settings.window_default.is_none() {
-                    if let Some(bounds) = settings.window {
-                        settings.window_default = Some(bounds);
-                        let _ = save_settings_inner(app.handle(), &settings);
-                    }
-                }
+                //
+                // Saving at every launch also means there is a backup from the first one on.
+                let settings = update_settings(app.handle(), |stored| {
+                    stored.window_default = stored.window_default.or(stored.window);
+                })
+                .or_else(|_| read_settings(app.handle()))
+                .unwrap_or_default();
                 let _ = apply_window_min_size(&window, settings.displayers_enabled);
                 if settings.hide_window_border {
                     // tauri.conf.json's backgroundColor; the page sends its theme colour.
@@ -3275,6 +3486,17 @@ pub fn run() {
                 }
                 if settings.remember_window_position {
                     if let Some(bounds) = settings.window {
+                        let monitors: Vec<_> = window
+                            .available_monitors()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(monitor_physical)
+                            .collect();
+                        let primary =
+                            window.primary_monitor().ok().flatten().as_ref().map(monitor_physical);
+                        let (bounds, stand_in) =
+                            opening_place(bounds, settings.window_default, &monitors, primary);
+                        app.state::<AppState>().stand_in_place.store(stand_in, Ordering::SeqCst);
                         let _ =
                             set_window_bounds(&window, &bounds, settings.expand_borderless_edges);
                     }
@@ -3349,6 +3571,8 @@ pub fn run() {
             save_hidden_history,
             save_settings,
             save_window_state,
+            set_shown_files,
+            take_settings_notice,
             set_displayers_enabled_window_constraint,
             set_window_frame,
             toggle_image_windows_always_on_top,
@@ -3388,6 +3612,102 @@ mod repeat_copy_tests {
         let repeats = state.repeat_copies.lock().unwrap();
         assert_eq!(repeats.len(), 1);
         assert_eq!(repeats[second], state.first_copied.lock().unwrap()["image:1x1:7"]);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{copy_contents, files_to_trim, remove_text_copies, write_text_copy};
+    use std::{
+        collections::HashSet,
+        fs,
+        path::PathBuf,
+        time::{Duration, SystemTime},
+    };
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clipboard-cache-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn trimming_spares_what_is_on_show_however_old_it_is() {
+        let start = SystemTime::UNIX_EPOCH;
+        let file = |n: u64| (start + Duration::from_secs(n), PathBuf::from(format!("{n}.png")));
+        let in_use = HashSet::from([PathBuf::from("0.png")]);
+        let mut gone = files_to_trim((0..10).map(file).collect(), 7, &in_use);
+        gone.sort();
+        assert_eq!(gone, [PathBuf::from("1.png"), PathBuf::from("2.png")]);
+    }
+
+    #[test]
+    fn a_cached_copy_is_as_new_as_the_copying() {
+        let dir = scratch("date");
+        let (photo, copy) = (dir.join("photo.png"), dir.join("copy.png"));
+        fs::write(&photo, "pixels").unwrap();
+        let taken = SystemTime::now() - Duration::from_secs(300_000_000);
+        fs::File::options().write(true).open(&photo).unwrap().set_modified(taken).unwrap();
+        copy_contents(&photo, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"pixels");
+        assert!(fs::metadata(&copy).unwrap().modified().unwrap().elapsed().unwrap().as_secs() < 60);
+        assert!(copy_contents(&dir.join("none.png"), &copy).is_err());
+    }
+
+    #[test]
+    fn text_edited_in_the_editor_is_neither_written_over_nor_deleted() {
+        let dir = scratch("text");
+        let (plain, edited) =
+            (write_text_copy(&dir, "plain").unwrap(), write_text_copy(&dir, "draft").unwrap());
+        fs::write(&edited, "draft, finished").unwrap();
+        assert_eq!(write_text_copy(&dir, "draft").unwrap(), edited);
+        remove_text_copies(&dir);
+        assert!(!plain.exists());
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "draft, finished");
+        fs::write(&edited, "draft").unwrap();
+        remove_text_copies(&dir);
+        assert!(!dir.exists(), "nothing left to keep");
+    }
+}
+
+#[cfg(test)]
+mod opening_place_tests {
+    use super::{opening_place, FloatRect, WindowState};
+
+    // The desk on 2026-12-30, in physical pixels: 125%, and 100% on the left.
+    const PRIMARY: (FloatRect, f64) = (FloatRect { x: 0.0, y: 0.0, w: 3840.0, h: 2160.0 }, 1.25);
+    const LEFT: (FloatRect, f64) = (FloatRect { x: -1920.0, y: 509.0, w: 1920.0, h: 1080.0 }, 1.0);
+    const RIGHT: (FloatRect, f64) = (FloatRect { x: 3840.0, y: 0.0, w: 1440.0, h: 2560.0 }, 1.25);
+
+    fn at(x: i32, y: i32) -> WindowState {
+        WindowState { x, y, width: 473, height: 575 }
+    }
+
+    fn place(last: WindowState, home: WindowState, monitors: &[(FloatRect, f64)]) -> (i32, i32, bool) {
+        let (found, stand_in) = opening_place(last, Some(home), monitors, Some(PRIMARY));
+        (found.x, found.y, stand_in)
+    }
+
+    #[test]
+    fn a_place_a_monitor_shows_is_used_as_it_is() {
+        let all = [PRIMARY, LEFT, RIGHT];
+        // Flush left on the left monitor: 7 px of invisible frame hang over its edge.
+        assert_eq!(place(at(-1927, 509), at(0, 0), &all), (-1927, 509, false));
+        assert_eq!(place(at(3300, 900), at(0, 0), &all), (3300, 900, false));
+        assert_eq!(place(at(2900, -7), at(0, 0), &all), (2900, -7, false));
+        assert_eq!(place(at(-9000, 0), at(0, 0), &[]), (-9000, 0, false), "monitors unknown");
+    }
+
+    #[test]
+    fn without_its_monitor_the_window_goes_home_or_to_the_middle() {
+        let without_left = [PRIMARY, RIGHT];
+        assert_eq!(place(at(-1927, 509), at(200, 100), &without_left), (200, 100, true));
+        let (x, y, stand_in) = place(at(-1927, 509), at(-1927, 509), &without_left);
+        assert!(stand_in);
+        assert_eq!((x, y), ((3072 - 473) / 2 + 1, (1728 - 575) / 2 + 1));
+        // Its top is above the screen: visible, but nothing to drag it by.
+        assert!(place(at(300, -300), at(200, 100), &without_left).2);
     }
 }
 

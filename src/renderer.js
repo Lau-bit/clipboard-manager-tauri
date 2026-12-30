@@ -8,7 +8,8 @@ const CLIPBOARD_FALLBACK_POLL_MS = 5000;
 // If a drain has been "in flight" longer than this, its await was almost certainly frozen by a
 // WebView2 suspend / sleep-wake and will never settle; the guard is treated as stale so a new
 // drain can proceed. Must comfortably exceed any real drain (a single fast IPC round-trip).
-const DRAIN_STUCK_MS = 8000;// Number of distinct abstract-shape styles to cycle tiles through. Anchors themselves
+const DRAIN_STUCK_MS = 8000;
+// Number of distinct abstract-shape styles to cycle tiles through. Anchors themselves
 // are unlimited; this only controls the visual variety of the generated shapes.
 const ANCHOR_SHAPE_VARIANTS = 6;
 const DEFAULT_ANCHOR_COUNT = 6;
@@ -44,8 +45,8 @@ const OPENED_IMAGE_SIZE_MAX_PERCENT = 100;
 const OPENED_IMAGE_SCREEN_CAP_MIN = 20;
 const OPENED_IMAGE_SCREEN_CAP_MAX = 100;
 const OPENED_IMAGE_SCREEN_CAP_DEFAULT = 45;
-// A copied text item can be megabytes (a whole file, a build log). The item keeps all of it —
-// copying it back must be lossless — but the DOM only ever needs enough to fill a small grid
+// A copied text item can be megabytes (a whole file, a build log). The item keeps all of it (up to
+// the backend's 4 MB cap) — copying it back must be lossless — but the DOM only ever needs enough to fill a small grid
 // cell, a tooltip, or a displayer. Handing the full payload to any of those costs layout time
 // and memory for characters nobody can read: a 4 MB item measured ~165ms of layout per tile,
 // and `title` hands the whole string to the OS tooltip.
@@ -63,6 +64,10 @@ const DISPLAYER_TEXT_MAX = 50000;
 // Anchor emoji are capped by CODE POINT, not by UTF-16 unit: slicing mid-surrogate leaves a
 // lone half that renders as a replacement glyph and gets persisted that way.
 const ANCHOR_EMOJI_MAX_CODE_POINTS = 8;
+// What the backend puts after a text it had to cut (truncate_clipboard_text in lib.rs).
+const TEXT_CUT_MARK = '\n… (truncated)';
+// A message about something gone wrong stays long enough to be read.
+const PROBLEM_TOAST_MS = 9000;
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -164,6 +169,7 @@ const els = {
 
 const state = {
   settings: null,
+  settingsLoaded: false, // false: what is in `settings` is made up, and must never be saved
   history: [],
   selectedId: null,
   selectedItemSnapshot: null,
@@ -178,10 +184,12 @@ const state = {
   clipboardUnlisten: null,
   onClipboard: null, // fingerprint of the item last put on the clipboard, here or elsewhere
   drainInFlight: false,
+  drainAgain: false,
   drainStartedAt: 0,
   saveWindowTimer: null,
   anchorSaveTimer: null,
   hiddenHistorySaveTimer: null,
+  shownFilesTimer: null,
   toastTimer: null,
   previewBiasSaveTimer: null,
   previewBiasHoldTimer: null,
@@ -408,19 +416,51 @@ function modeLabel(mode) {
   }
 }
 
-function showToast(message) {
+function showToast(message, duration = 1300) {
   clearTimeout(state.toastTimer);
   els.toast.textContent = message;
   els.toast.classList.add('visible');
-  state.toastTimer = setTimeout(() => els.toast.classList.remove('visible'), 1300);
+  state.toastTimer = setTimeout(() => els.toast.classList.remove('visible'), duration);
 }
 
 // Settings the BACKEND owns: save_settings carries them over from disk whatever we send, and
 // they change from outside this renderer (drag end, the image windows' menu).
 const BACKEND_OWNED_SETTINGS = ['window', 'windowDefault', 'imageWindowsAlwaysOnTop'];
 
+// Null when the file is there but cannot be read, for a second or so of trying.
+async function loadSettings() {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await window.clipboardAPI.loadSettings();
+    } catch (error) {
+      console.error('Settings could not be loaded', error);
+      if (attempt === 5) return null;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
+}
+
+// The backend had to repair the settings file: say so once.
+async function showSettingsNotice() {
+  const notice = await window.clipboardAPI.takeSettingsNotice().catch(() => null);
+  if (notice) showToast(notice, PROBLEM_TOAST_MS);
+}
+
+// True when the settings are on disk. When they are not, the user has been told, so a caller only
+// has to keep its own "saved" message to itself.
 async function saveSettings() {
-  const saved = await window.clipboardAPI.saveSettings(state.settings);
+  if (!state.settingsLoaded) {
+    showToast('The settings file could not be read, so changes are not saved. Restart to try again.', PROBLEM_TOAST_MS);
+    return false;
+  }
+  let saved;
+  try {
+    saved = await window.clipboardAPI.saveSettings(state.settings);
+  } catch (error) {
+    console.error('Settings could not be saved', error);
+    showToast(`Settings not saved: ${error?.message || error}`, PROBLEM_TOAST_MS);
+    return false;
+  }
   // Take only the backend-owned keys from the reply. Replacing the whole object with it used
   // to revert any edit made while the save was in flight — the tail of an anchor title typed
   // during the round trip — and the next save then wrote that reverted copy to disk.
@@ -428,6 +468,7 @@ async function saveSettings() {
     if (saved && key in saved) state.settings[key] = saved[key];
   }
   applySettingsClasses();
+  return true;
 }
 
 function validAnchor(anchor) {
@@ -478,6 +519,17 @@ function scheduleHiddenHistorySave() {
   state.hiddenHistorySaveTimer = setTimeout(() => {
     window.clipboardAPI.saveHiddenHistory(hiddenHistoryItems()).catch(() => {});
   }, 250);
+}
+
+// The files behind everything on show, so that the backend's cache trim spares them. It cannot tell
+// by itself which of the files it wrote are still in the grid.
+function scheduleShownFilesReport() {
+  clearTimeout(state.shownFilesTimer);
+  state.shownFilesTimer = setTimeout(() => {
+    const items = [...state.history, ...state.displayers.map(displayer => displayer.item)];
+    const paths = items.flatMap(item => [item?.filePath, item?.thumbnailPath]).filter(Boolean);
+    window.clipboardAPI.setShownFiles([...new Set(paths)]).catch(() => {});
+  }, 100);
 }
 
 async function restoreHiddenHistory() {
@@ -717,7 +769,7 @@ function resetPreviewBias() {
 function schedulePreviewBiasSave() {
   clearTimeout(state.previewBiasSaveTimer);
   state.previewBiasSaveTimer = setTimeout(() => {
-    saveSettings().catch(() => {});
+    saveSettings();
   }, 300);
 }
 
@@ -818,7 +870,7 @@ function setActiveDisplayer(index) {
   });
   // Only persist when the active displayer actually changes; this fires on every
   // focus/pointerdown, so an unconditional save would spam settings.json to disk.
-  if (changed) saveSettings().catch(() => {});
+  if (changed) saveSettings();
 }
 
 function visibleDisplayers() {
@@ -1035,6 +1087,7 @@ function renderHistory() {
   els.historyGrid.replaceChildren(...nodes);
   els.historyGrid.scrollTop = scrollTop;
   scheduleHiddenHistorySave();
+  scheduleShownFilesReport();
 }
 
 // For changes that put an item first: that is where the selection went, so show it.
@@ -1264,7 +1317,8 @@ async function copyAndRaise(item) {
     return;
   }
   item.createdAt = Date.now(); // copied again just now, which is also why it moves to the front
-  state.history = state.history.filter(existing => existing.id !== item.id);
+  // By content too: the same thing may have been announced again while the copy was under way.
+  state.history = state.history.filter(existing => existing.id !== item.id && existing.fingerprint !== item.fingerprint);
   state.history.unshift(item);
   state.history.length = Math.min(state.history.length, state.settings.maxHistory);
   state.selectedAnchorId = null;
@@ -1273,6 +1327,7 @@ async function copyAndRaise(item) {
   renderAnchors();
   // The tile itself says it was copied; in words only when it cannot.
   if (!tileMotion.copied(item.id, renderHistoryFromTop, already)) showToast('Copied');
+  if (item.text?.endsWith(TEXT_CUT_MARK)) showToast('Copied without its end: the text was over 4 MB', PROBLEM_TOAST_MS);
 }
 
 // Double-click: images open in their own floating viewer window; text still copies.
@@ -1747,8 +1802,16 @@ async function removeFromPool(path) {
       changed = true;
     }
   });
+  // Anchor images live in the same pool.
+  state.settings.attentionAnchors.forEach(anchor => {
+    if (anchor.imagePath === path) {
+      anchor.imagePath = null;
+      changed = true;
+    }
+  });
   if (changed) {
     renderDisplayers();
+    renderAnchors();
     await saveSettings();
   }
   await renderImagePool();
@@ -1757,12 +1820,18 @@ async function removeFromPool(path) {
 async function saveCurrentAsDefault(index) {
   const displayer = state.displayers[index];
   if (!displayer.item?.filePath || displayer.item.bundled) return;
-  const savedPath = await window.clipboardAPI.saveImageAsDefault(displayer.item.filePath);
+  let savedPath;
+  try {
+    savedPath = await window.clipboardAPI.saveImageAsDefault(displayer.item.filePath);
+  } catch (error) {
+    console.error(error);
+    showToast('Could not save the image');
+    return;
+  }
   state.settings.displayers[index].defaultImagePath = savedPath;
   state.settings.displayers[index].mode = 'defaultImage';
   renderDisplayers();
-  await saveSettings();
-  showToast('Default saved');
+  if (await saveSettings()) showToast('Default saved');
 }
 
 async function clearDisplayer(index) {
@@ -1906,7 +1975,7 @@ function createAnchorEditor(anchor, index) {
     refreshEditor();
     updateAnchorsAfterLocalEdit();
   });
-  emoji.addEventListener('change', () => saveSettings().catch(() => {}));
+  emoji.addEventListener('change', saveSettings);
 
   const title = document.createElement('input');
   title.type = 'text';
@@ -1918,7 +1987,7 @@ function createAnchorEditor(anchor, index) {
     refreshEditor();
     updateAnchorsAfterLocalEdit();
   });
-  title.addEventListener('change', () => saveSettings().catch(() => {}));
+  title.addEventListener('change', saveSettings);
 
   const imageState = document.createElement('span');
   imageState.className = 'anchor-image-state';
@@ -1993,8 +2062,7 @@ function generateShapePattern() {
 }
 
 async function generateAnchorShape(index) {
-  await updateAnchor(index, { shapePattern: generateShapePattern() }, true);
-  showToast('Shape generated');
+  if (await updateAnchor(index, { shapePattern: generateShapePattern() }, true)) showToast('Shape generated');
 }
 
 function setFocusedAnchorIndex(index) {
@@ -2015,7 +2083,7 @@ function updateAnchorsAfterLocalEdit() {
 function scheduleAnchorSave() {
   clearTimeout(state.anchorSaveTimer);
   state.anchorSaveTimer = setTimeout(() => {
-    saveSettings().catch(() => {});
+    saveSettings();
   }, 350);
 }
 
@@ -2027,8 +2095,9 @@ async function updateAnchor(index, patch, rerenderManager = false) {
   }
   renderAnchors();
   renderHistory();
-  await saveSettings();
+  const saved = await saveSettings();
   if (rerenderManager && state.anchorManagerOpen) renderAnchorManager();
+  return saved;
 }
 
 async function pickAnchorImage(index) {
@@ -2044,8 +2113,7 @@ async function pickAnchorImage(index) {
 
   try {
     const imagePath = await window.clipboardAPI.addDefaultImage(filePath);
-    await updateAnchor(index, { imagePath }, true);
-    showToast('Image set');
+    if (await updateAnchor(index, { imagePath }, true)) showToast('Image set');
   } catch (error) {
     console.error(error);
     showToast('Could not add image');
@@ -2065,8 +2133,7 @@ async function pasteAnchorImage(index) {
     showToast('No image on clipboard');
     return;
   }
-  await updateAnchor(index, { imagePath }, true);
-  showToast('Image set');
+  if (await updateAnchor(index, { imagePath }, true)) showToast('Image set');
 }
 
 async function addAnchor() {
@@ -2229,9 +2296,14 @@ async function drainClipboardQueue() {
     // then pile up unseen in the backend's pending queue). If we've been "in flight" far
     // longer than any real drain could take, treat the old one as dead and fall through so
     // draining can resume on its own.
+    //
+    // What was announced just now may have missed the list already on its way here. Look again
+    // when that has arrived, or the item waits for the backstop poll: up to 5 seconds.
+    state.drainAgain = true;
     if (Date.now() - state.drainStartedAt < DRAIN_STUCK_MS) return;
   }
   state.drainInFlight = true;
+  state.drainAgain = false;
   state.drainStartedAt = Date.now();
   try {
     const items = await window.clipboardAPI.drainClipboardItems();
@@ -2242,6 +2314,7 @@ async function drainClipboardQueue() {
   } finally {
     state.drainInFlight = false;
   }
+  if (state.drainAgain) await drainClipboardQueue();
 }
 
 function scheduleClipboardFallbackDrain() {
@@ -2370,14 +2443,12 @@ function bindChrome() {
   els.settingThumbnailFill.addEventListener('change', async () => {
     state.settings.thumbnailZoomToFill = els.settingThumbnailFill.checked;
     applyPreviewFillSettings();
-    await saveSettings();
-    showToast(state.settings.thumbnailZoomToFill ? 'Previews fill their cell' : 'Previews shown at natural size');
+    if (await saveSettings()) showToast(state.settings.thumbnailZoomToFill ? 'Previews fill their cell' : 'Previews shown at natural size');
   });
   els.settingPortraitTopBias.addEventListener('change', async () => {
     state.settings.portraitTopBias = els.settingPortraitTopBias.checked;
     applyPreviewFillSettings();
-    await saveSettings();
-    showToast(state.settings.portraitTopBias ? 'Portraits focus on top (faces)' : 'Portraits centered');
+    if (await saveSettings()) showToast(state.settings.portraitTopBias ? 'Portraits focus on top (faces)' : 'Portraits centered');
   });
   els.historyColumnsControl.addEventListener('click', async event => {
     const button = event.target.closest('[data-columns]');
@@ -2401,8 +2472,7 @@ function bindChrome() {
     els.settingOpenedImageSize.addEventListener('change', async () => {
       state.settings.openedImageSize = normalizeOpenedImageSize(els.settingOpenedImageSize.value);
       applyOpenedImageSizeControl();
-      await saveSettings();
-      showToast(`Images open at ${openedImageSizeLabelText(state.settings.openedImageSize).toLowerCase()}`);
+      if (await saveSettings()) showToast(`Images open at ${openedImageSizeLabelText(state.settings.openedImageSize).toLowerCase()}`);
     });
   }
   if (els.settingOpenedImageScreenCap) {
@@ -2416,7 +2486,7 @@ function bindChrome() {
     els.settingOpenedImageScreenCap.addEventListener('change', async () => {
       state.settings.openedImageScreenCap = normalizeOpenedImageScreenCap(els.settingOpenedImageScreenCap.value);
       applyOpenedImageScreenCapControl();
-      await saveSettings();
+      if (!await saveSettings()) return;
       const value = state.settings.openedImageScreenCap;
       showToast(value >= OPENED_IMAGE_SCREEN_CAP_MAX
         ? 'Opened images: no screen cap'
@@ -2438,12 +2508,11 @@ function bindChrome() {
   document.addEventListener('pointercancel', stopPreviewBiasRepeat);
   els.settingHideTopbarStartup.addEventListener('change', async () => {
     state.settings.hideTopbarOnStartup = els.settingHideTopbarStartup.checked;
-    await saveSettings();
-    showToast(state.settings.hideTopbarOnStartup ? 'Top bar will hide on startup' : 'Top bar will show on startup');
+    if (await saveSettings()) showToast(state.settings.hideTopbarOnStartup ? 'Top bar will hide on startup' : 'Top bar will show on startup');
   });
   els.settingRememberWindowPosition.addEventListener('change', async () => {
     state.settings.rememberWindowPosition = els.settingRememberWindowPosition.checked;
-    await saveSettings();
+    if (!await saveSettings()) return;
     if (state.settings.rememberWindowPosition) {
       await window.clipboardAPI.saveWindowState().catch(() => {});
     }
@@ -2453,14 +2522,14 @@ function bindChrome() {
     state.settings.hideWindowBorder = els.settingHideWindowBorder.checked;
     applySettingsClasses();
     window.windowFrame.set(state.settings.hideWindowBorder);
-    await saveSettings();
-    showToast(state.settings.hideWindowBorder ? 'Windows border hidden' : 'Windows border shown');
+    if (await saveSettings()) showToast(state.settings.hideWindowBorder ? 'Windows border hidden' : 'Windows border shown');
   });
   els.settingExpandBorderlessEdges.addEventListener('change', async () => {
     state.settings.expandBorderlessEdges = els.settingExpandBorderlessEdges.checked;
     applySettingsClasses();
-    await saveSettings();
+    const saved = await saveSettings();
     await window.clipboardAPI.adjustWindowBorderlessEdges(state.settings.expandBorderlessEdges).catch(() => {});
+    if (!saved) return;
     await window.clipboardAPI.saveWindowState().catch(() => {});
     showToast(state.settings.expandBorderlessEdges ? 'Borderless edges expanded' : 'Borderless edges restored');
   });
@@ -2524,7 +2593,7 @@ function bindChrome() {
     clearTimeout(state.pollTimer);
     if (typeof state.clipboardUnlisten === 'function') state.clipboardUnlisten();
     window.clipboardAPI.saveWindowState().catch(() => {});
-    window.clipboardAPI.saveSettings(state.settings).catch(() => {});
+    if (state.settingsLoaded) window.clipboardAPI.saveSettings(state.settings).catch(() => {});
   });
 }
 
@@ -2639,7 +2708,9 @@ function isTextInput(target) {
 }
 
 async function init() {
-  state.settings = normalizeSettings(await window.clipboardAPI.loadSettings().catch(defaultSettings));
+  const stored = await loadSettings();
+  state.settingsLoaded = !!stored;
+  state.settings = normalizeSettings(stored || defaultSettings());
   state.settings.topbarVisible = !state.settings.hideTopbarOnStartup;
   applySettingsClasses();
   window.windowFrame.set(state.settings.hideWindowBorder);
@@ -2660,6 +2731,9 @@ async function init() {
     await window.clipboardAPI.saveWindowState().catch(() => {});
   }
   startClipboardDrain();
+  if (!stored) showToast('The settings file could not be read. These are the defaults, and changes are not saved.', PROBLEM_TOAST_MS);
+  window.clipboardAPI.onSettingsNotice(showSettingsNotice)?.catch(() => {});
+  showSettingsNotice();
 }
 
 async function start() {
